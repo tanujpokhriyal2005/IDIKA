@@ -20,9 +20,11 @@ How it works, per 10 m pixel and per year:
 import datetime
 import html
 import json
+import math
 import os
 import re
 import sys
+import time
 import urllib.request
 import warnings
 import xml.etree.ElementTree as ET
@@ -167,19 +169,44 @@ def train(tiles=48, per_class=30):
     print(f"Saved {len(rows)} training points to {TRAIN_FILE}: {counts}")
 
 
-def training_table():
+def training_rows():
+    """The training points, balanced and with a fixed random split value, in a fixed order."""
     rows = json.load(open(TRAIN_FILE))
     rnd = __import__("random").Random(5)
     by = {}
     for r in rows:
         by.setdefault(r["label"], []).append(r)
-    feats = []
+    out = []
     for label, rs in by.items():
         rnd.shuffle(rs)
         # Balance the classes: at most 600 points each, so common crops don't drown rare built-up.
         for r in rs[:600]:
-            feats.append(ee.Feature(None, {**r, "split": rnd.random()}))
-    return ee.FeatureCollection(feats)
+            out.append({**r, "split": rnd.random()})
+    return out
+
+
+_TABLE = None
+
+
+def training_table():
+    """The training points as an Earth Engine table. They travel as one compact list of
+    text (one line of numbers per point) and become features on Earth Engine's side: sent
+    as 3,600 separate features, every request took ~270 MB and ~20 s of CPU just to write,
+    which ran the server's worker out of memory. repr() writes each number exactly, so it
+    is the same points, order and values, and so the same model."""
+    global _TABLE
+    if _TABLE is None:
+        rows = training_rows()
+        props = BASE_FEATURES + EMB_FEATURES + ["label", "split"]
+        assert all(set(r) == set(props) for r in rows), "training points have unexpected properties"
+        lines = ee.List([",".join(repr(r[k]) for k in props) for r in rows])
+
+        def point(line):
+            values = ee.String(line).split(",").map(lambda s: ee.Number.parse(s))
+            d = ee.Dictionary.fromLists(props, values)
+            return ee.Feature(None, d.set("label", ee.Number(d.get("label")).toInt()))
+        _TABLE = ee.FeatureCollection(lines.map(point))
+    return _TABLE
 
 
 def model(with_emb, mode="MULTIPROBABILITY", part=None):
@@ -236,16 +263,45 @@ def calibrate(bins=10):
 
 # ---------- parcels ----------
 
+def _tag(e):
+    """An XML element's name without its namespace (KML files use several, or none)."""
+    return e.tag.rsplit("}", 1)[-1] if isinstance(e.tag, str) else ""
+
+
 def read_parcels(path):
+    """Yields (name, file, ring) for every polygon in a KML file or a folder of them. Any
+    KML namespace (or none) works, like the dashboard's upload check. A polygon whose
+    corners can't be read still comes through, with the corners it has, so the check can
+    say so for that parcel instead of stopping."""
     files = [os.path.join(path, f) for f in sorted(os.listdir(path)) if f.lower().endswith(".kml")] if os.path.isdir(path) else [path]
-    ns = "{http://www.opengis.net/kml/2.2}"
     for f in files:
-        for pm in ET.parse(f).getroot().iter(ns + "Placemark"):
-            name = (pm.findtext(ns + "name") or os.path.splitext(os.path.basename(f))[0]).strip()
-            for i, poly in enumerate(pm.iter(ns + "Polygon")):
-                text = poly.find(f".//{ns}outerBoundaryIs//{ns}coordinates").text
-                ring = [[float(v) for v in p.split(",")[:2]] for p in text.split()]
+        for pm in ET.parse(f).getroot().iter():
+            if _tag(pm) != "Placemark":
+                continue
+            given = next((c.text for c in pm if _tag(c) == "name"), None)
+            name = (given or "").strip() or os.path.splitext(os.path.basename(f))[0]
+            polys = [e for e in pm.iter() if _tag(e) == "Polygon"]
+            for i, poly in enumerate(polys):
+                outer = next((e for e in poly.iter() if _tag(e) == "outerBoundaryIs"), poly)
+                coords = next((e for e in outer.iter() if _tag(e) == "coordinates"), None)
+                ring = []
+                for p in ((coords.text or "") if coords is not None else "").split():
+                    v = p.split(",")
+                    try:
+                        ring.append([float(v[0]), float(v[1])])
+                    except (ValueError, IndexError):
+                        pass
                 yield (name if i == 0 else f"{name} ({i + 1})"), os.path.basename(f), ring
+
+
+def ring_problem(ring):
+    """Why a parcel's boundary can't be checked, or None if it looks fine."""
+    corners = {(round(x, 7), round(y, 7)) for x, y in ring}
+    if len(corners) < 3:
+        return "the boundary has fewer than 3 corners"
+    if any(not (-180 <= x <= 180 and -90 <= y <= 90) for x, y in ring):
+        return "the boundary has corners outside the map (longitude/latitude swapped?)"
+    return None
 
 
 def year_maps(geom, last_year, full, base):
@@ -266,13 +322,40 @@ def calibrated(p, curves):
     return cal.divide(cal.reduce(ee.Reducer.sum()).max(1e-6))
 
 
-def parcel_numbers(geom, maps, calib):
+def frame(ring):
+    """The picture area around a parcel (its bounding box plus about 120 m) and a grid of
+    about 10 m cells on it, in degrees: (west, south, east, north, cell width, cell height)."""
+    xs, ys = [p[0] for p in ring], [p[1] for p in ring]
+    cos = max(math.cos(math.radians((min(ys) + max(ys)) / 2)), 0.01)
+    my, mx = 120 / 111320, 120 / (111320 * cos)
+    cw, ch = 10 / (111320 * cos), 10 / 111320
+    west, south, east, north = min(xs) - mx, min(ys) - my, max(xs) + mx, max(ys) + my
+    # Earth Engine returns at most 262,144 cells; a very large parcel gets coarser cells.
+    cells = ((east - west) / cw + 1) * ((north - south) / ch + 1)
+    k = max(1, math.ceil(math.sqrt(cells / 200000)))
+    return west, south, east, north, cw * k, ch * k
+
+
+def rgb_composite(geom, y):
+    """Clear-sky natural colour for October to December of year y (after the monsoon,
+    forests are in leaf and the air is clear)."""
+    return s2_clear(geom, f"{y}-10-01", f"{y + 1}-01-01").select(["B4", "B3", "B2"]).median()
+
+
+def parcel_dict(geom, maps, calib, years, fr=None):
+    """Everything the decision needs for one parcel, as one Earth Engine dictionary (not
+    fetched yet). years: which years' rows to include (all, or a part when a parcel is too
+    heavy for one request). With fr (the picture frame), it also holds the parcel-wide
+    numbers and what the pictures need: the colour range of the two satellite photos and
+    the land-cover grid of the first and latest year, so no separate request (and no
+    second run of the model) is needed for them."""
     area = ee.Image.pixelArea()
     inner = geom.buffer(-10, 1)
     strip = geom.buffer(30, 1).difference(geom, 1)
     last = max(maps)
     rows = []
-    for y, (p, key) in maps.items():
+    for y in years:
+        p, key = maps[y]
         cls = classes(p)
         # Each 10 m square counts as its single most likely class (no smearing of chances).
         hard = ee.Image.cat([area.updateMask(cls.eq(k)).rename(c) for k, c in enumerate(CLASSES)]
@@ -300,8 +383,13 @@ def parcel_numbers(geom, maps, calib):
             # Average calibrated chance of each land type over the parcel (latest two years).
             row["pcal"] = cal.reduceRegion(ee.Reducer.mean(), geom, 10)
         rows.append(ee.Dictionary(row))
+    if fr is None:
+        return ee.Dictionary({"years": rows})
     gfw = area.updateMask(GFC.select("lossyear").gte(17))
     b = BUILDINGS.filterBounds(geom).filter(ee.Filter.gte("confidence", 0.75))
+    west, south, east, north, cw, ch = fr
+    box = ee.Geometry.Rectangle([west, south, east, north], None, False)
+    grid = ee.Projection("EPSG:4326", [cw, 0, west, 0, -ch, north])
     return ee.Dictionary({
         "area": geom.area(1), "inner_area": inner.area(1), "centre": geom.centroid(1).coordinates(),
         "years": rows,
@@ -310,7 +398,12 @@ def parcel_numbers(geom, maps, calib):
         "bld_conf": b.aggregate_mean("confidence"),
         "bld_m2": b.map(lambda x: x.set("a", x.geometry().intersection(geom, 1).area(1))).aggregate_sum("a"),
         "bld_inner_n": b.filterBounds(inner).size(),
-    }).getInfo()
+        "vis": {str(y): rgb_composite(geom, y).reduceRegion(ee.Reducer.percentile([2, 98]), box, 10)
+                for y in (FIRST_YEAR, last)},
+        "cmap": {str(y): classes(maps[y][0]).rename("c").reproject(grid)
+                 .sampleRectangle(region=box, defaultValue=255).get("c")
+                 for y in (FIRST_YEAR, last)},
+    })
 
 
 def decide(r, last_year):
@@ -432,34 +525,24 @@ def land_type(yrs, y):
             "confidence": (yrs[y].get("pcal") or {}).get(top) or 0, "shares": shares}
 
 
-def save_thumb(img, region, path, dims=300):
-    urllib.request.urlretrieve(img.getThumbURL({"region": region, "dimensions": dims, "format": "png"}), path)
+# ---------- running a check ----------
+#
+# Training the random forest takes Earth Engine about a minute, and it happens again in
+# every request that uses the model. So a check sends the parcels in groups: one request
+# per group computes the decision numbers for all of its parcels and the land-cover grids
+# for their pictures, so the model is trained once per group instead of three times per
+# parcel. The numbers are the same as checking each parcel alone. Natural-colour photos
+# don't need the model and are fetched separately, several at a time.
 
-
-def pictures(name, geom, maps, outdir, last_year, tick=lambda: None):
-    region = geom.buffer(120).bounds()
-    edge = ee.Image().paint(ee.FeatureCollection([ee.Feature(geom)]), 1, 2).visualize(palette=["ffff00"])
-    safe = re.sub(r"[^A-Za-z0-9]+", "_", name).strip("_")
-    out = {}
-    for y in (FIRST_YEAR, last_year):
-        # October to December: after the monsoon, forests are in leaf and the air is clear.
-        rgb = s2_clear(geom, f"{y}-10-01", f"{y + 1}-01-01").select(["B4", "B3", "B2"]).median()
-        p = rgb.reduceRegion(ee.Reducer.percentile([2, 98]), region, 10).getInfo()
-        # Remove each colour's haze (its darkest values), then use one scale for all three,
-        # which keeps the natural colour balance.
-        lo = [p[f"{b}_p2"] for b in ("B4", "B3", "B2")]
-        span = max(p[f"{b}_p98"] - p[f"{b}_p2"] for b in ("B4", "B3", "B2"))
-        vis = rgb.visualize(min=lo, max=[v + span for v in lo], gamma=1.2)
-        f = f"{safe}_photo_{y}.png"
-        save_thumb(vis.blend(edge), region, os.path.join(outdir, f))
-        out[f"photo_{y}"] = f
-        tick()
-        f = f"{safe}_map_{y}.png"
-        save_thumb(classes(maps[y][0]).visualize(min=0, max=5, palette=PALETTE).blend(edge), region, os.path.join(outdir, f))
-        out[f"map_{y}"] = f
-        tick()
-    return out
-
+GROUP = int(os.environ.get("LANDCHECK_GROUP", "6"))           # parcels per Earth Engine request
+WORKERS = int(os.environ.get("LANDCHECK_WORKERS", "3"))       # group requests at the same time
+PHOTO_WORKERS = int(os.environ.get("LANDCHECK_PHOTO_WORKERS", "6"))
+# Where several Sentinel-2 tiles overlap, a parcel has 3-4 times the usual images (300+ a
+# year instead of ~90) and ten years of them don't fit in one request. Such parcels are
+# found up front with a cheap count and checked alone, two years per request, in parallel.
+HEAVY_IMAGES = int(os.environ.get("LANDCHECK_HEAVY_IMAGES", "200"))
+HEAVY_YEARS = 2
+PIC_PX = 300  # longest side of each picture
 
 # Work units per parcel, for progress: the satellite numbers take most of the time,
 # then four pictures.
@@ -467,54 +550,378 @@ NUMBER_UNITS, PICTURE_UNITS = 6, 4
 UNITS_PER_PARCEL = NUMBER_UNITS + PICTURE_UNITS
 
 
+class TooHeavy(Exception):
+    """Earth Engine ran out of memory or time for a request: split it and try again."""
+
+
+class ParcelError(Exception):
+    """This one parcel can't be checked (the message says why)."""
+
+
+class _Abort(BaseException):
+    """The check was stopped (paused or deleted on the dashboard). A BaseException so the
+    per-parcel error handling doesn't swallow it."""
+
+
+FATAL = ("permission", "not registered", "not found or", "unauthenticated", "invalid_grant", "access denied",
+         "has not been used in project", "is disabled", "billing")
+
+
+def _problem(e):
+    """'split', 'retry', 'fatal' (the whole check can't work: sign-in, permission, project)
+    or 'fail' (this request only) for an error from Earth Engine or the network."""
+    import urllib.error
+    m = str(e).lower()
+    if any(s in m for s in ("memory limit", "computation timed out", "too large", "payload size",
+                            "too many pixels", "too many edges", "exceeds the limit")):
+        return "split"
+    if any(s in m for s in FATAL):
+        return "fatal"
+    if isinstance(e, urllib.error.HTTPError):  # picture download: only 429 and 5xx are worth a retry
+        return "retry" if e.code == 429 or e.code >= 500 else "fail"
+    name = type(e).__name__
+    if (isinstance(e, (OSError, TimeoutError)) or name in ("ServerNotFoundError", "TransportError", "HttpLib2Error")
+            or re.search(r"\b(429|500|502|503|504)\b", m) or any(s in m for s in (
+                "too many concurrent", "rate limit", "internal error", "unavailable", "deadline", "timed out",
+                "connection", "reset by peer", "temporarily", "try again"))):
+        return "retry"
+    return "fail"
+
+
+class Fatal(Exception):
+    """Earth Engine refuses every request (sign-in, permission or project problem)."""
+
+
+def _retry(fn, stopped, tries=5):
+    """Runs fn, waiting and retrying when Earth Engine is busy or the network drops.
+    Raises TooHeavy when the request itself is too big, Fatal when nothing can work."""
+    for attempt in range(tries):
+        if stopped():
+            raise _Abort()
+        try:
+            return fn()
+        except Exception as e:
+            kind = _problem(e)
+            if kind == "split":
+                raise TooHeavy(str(e)) from e
+            if kind == "fatal":
+                raise Fatal(str(e)) from e
+            if kind == "fail" or attempt == tries - 1:
+                raise
+            for _ in range(min(60, 5 * 2 ** attempt)):  # wait, but notice a stop
+                if stopped():
+                    raise _Abort()
+                time.sleep(1)
+
+
+def _download(url):
+    with urllib.request.urlopen(url, timeout=180) as r:
+        return r.read()
+
+
+def _png(path, rows):
+    """Writes an RGB PNG from rows of bytes (3 per pixel). No extra library needed."""
+    import struct
+    import zlib
+
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
+    h, w = len(rows), len(rows[0]) // 3
+    raw = b"".join(b"\x00" + bytes(r) for r in rows)
+    with open(path, "wb") as f:
+        f.write(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
+                + chunk(b"IDAT", zlib.compress(raw, 9)) + chunk(b"IEND", b""))
+
+
+def land_map_png(grid, ring, fr, path):
+    """Draws the agent's land-cover grid (one cell per 10 m) with the parcel edge in yellow."""
+    west, south, east, north, cw, ch = fr
+    nr, nc = len(grid), max((len(r) for r in grid), default=0)
+    if not nr or not nc:
+        raise ValueError("empty land-cover grid")
+    s = max(1, PIC_PX // max(nr, nc))
+    colours = [bytes.fromhex(c) for c in PALETTE]
+    blank = bytes([235, 235, 235])
+    rows = []
+    for r in grid:
+        line = bytearray()
+        for v in list(r) + [255] * (nc - len(r)):
+            line += (colours[int(v)] if v is not None and 0 <= int(v) < len(colours) else blank) * s
+        rows += [bytearray(line) for _ in range(s)]
+    w, h = nc * s, nr * s
+    pts = [((x - west) / cw * s, (north - y) / ch * s) for x, y in ring]
+    for (x1, y1), (x2, y2) in zip(pts, pts[1:] + pts[:1]):
+        steps = int(max(abs(x2 - x1), abs(y2 - y1)) * 2) + 1
+        for k in range(steps + 1):
+            x, y = x1 + (x2 - x1) * k / steps, y1 + (y2 - y1) * k / steps
+            for dx in (0, 1):
+                for dy in (0, 1):
+                    px, py = int(x) + dx - 1, int(y) + dy - 1
+                    if 0 <= px < w and 0 <= py < h:
+                        rows[py][px * 3:px * 3 + 3] = b"\xff\xff\x00"
+    _png(path, rows)
+
+
+def photo(geom, y, vis, fr, path, stopped):
+    """Saves the natural-colour satellite photo of year y with the parcel edge in yellow."""
+    west, south, east, north, _, _ = fr
+    rgb = rgb_composite(geom, y)
+    bands = ("B4", "B3", "B2")
+    if vis and all(vis.get(f"{b}_p{q}") is not None for b in bands for q in (2, 98)):
+        # Remove each colour's haze (its darkest values), then use one scale for all three,
+        # which keeps the natural colour balance.
+        lo = [vis[f"{b}_p2"] for b in bands]
+        span = max(max(vis[f"{b}_p98"] - vis[f"{b}_p2"] for b in bands), 0.01)
+        img = rgb.visualize(min=lo, max=[v + span for v in lo], gamma=1.2)
+    else:
+        img = rgb.visualize(min=0, max=0.3, gamma=1.2)
+    edge = ee.Image().paint(ee.FeatureCollection([ee.Feature(geom)]), 1, 2).visualize(palette=["ffff00"])
+    box = ee.Geometry.Rectangle([west, south, east, north], None, False)
+    url = _retry(lambda: img.blend(edge).getThumbURL({"region": box, "dimensions": PIC_PX, "format": "png"}), stopped)
+    data = _retry(lambda: _download(url), stopped)
+    with open(path, "wb") as f:
+        f.write(data)
+
+
 def check(path, outdir, title=None, progress=None):
     """Checks every parcel in a KML (file or folder) and writes report.html to outdir.
     progress, if given, is called as parcels move along with a dict: units done and in
-    all, parcels done and started. It may raise to stop the check."""
+    all, parcels done and started. It may raise to stop the check; check() then raises
+    that same error. A parcel that can't be checked (a broken boundary, or Earth Engine
+    failing on it) is reported as "A person checks" with the reason; the rest go on."""
     import threading
-    from concurrent.futures import ThreadPoolExecutor
+    from concurrent.futures import ThreadPoolExecutor, as_completed
     os.makedirs(outdir, exist_ok=True)
     last_year = datetime.date.today().year
+    years = list(range(FIRST_YEAR, last_year + 1))
     if not os.path.exists(CALIB_FILE):
         sys.exit("No calibration.json yet: run  python landcheck.py accuracy  first.")
     calib = json.load(open(CALIB_FILE))
     full, base = model(True), model(False)
     parcels = list(read_parcels(path))
+    if not parcels:
+        raise ValueError("No parcels found in the KML: it needs at least one polygon inside a Placemark.")
     lock = threading.Lock()
     state = {"units": 0, "total": len(parcels) * UNITS_PER_PARCEL, "done": 0, "started": 0, "parcels": len(parcels)}
+    stop = []  # the error progress() raised, once the check is stopped
+    results = [None] * len(parcels)
 
-    def tick(units=0, started=0, done=0):
+    def stopped():
+        """True once the check was paused or deleted. Asks progress() itself, so a stop is
+        noticed even in the middle of a long request or a retry wait."""
+        if not stop and progress:
+            with lock:
+                now = dict(state)
+            try:
+                progress(now)
+            except Exception as e:
+                stop.append(e)
+        return bool(stop)
+
+    def tick(units=0, started=0, done=0, i=None):
         with lock:
             state["units"] += units
             state["started"] += started
             state["done"] += done
+            if i is not None:
+                given[i] = given.get(i, 0) + units
             now = dict(state)
+        if stop:
+            raise _Abort()
         if progress:
-            progress(now)
+            try:
+                progress(now)
+            except Exception as e:
+                stop.append(e)
+                raise _Abort() from e
 
-    def one(parcel):
-        name, src, ring = parcel
-        tick(started=1)
-        geom = ee.Geometry.Polygon([ring])
-        maps = year_maps(geom, last_year, full, base)
-        r = parcel_numbers(geom, maps, calib)
-        tick(NUMBER_UNITS)
+    given = {}       # progress units already counted per parcel
+    ee_errors = []   # parcels Earth Engine failed on (not broken boundaries)
+
+    def failed(i, why):
+        name, src, ring = parcels[i]
+        xs, ys = [p[0] for p in ring] or [0], [p[1] for p in ring] or [0]
+        return {"name": name, "src": src, "ring": ring, "error": why, "verdict": "A person checks",
+                "reasons": [("review", f"could not be checked automatically: {why}")], "confidence": 0,
+                "area": 0, "centre": [sum(xs) / len(xs), sum(ys) / len(ys)], "pics": {}}
+
+    def give_up(i, why):
+        results[i] = failed(i, why)
+        tick(UNITS_PER_PARCEL - given.get(i, 0), done=1, i=i)
+
+    def fetch_years(geom, maps, yrs, fr):
+        """One parcel's numbers for the given years (and, with fr, the parcel-wide part and
+        what the pictures need). Splits into smaller requests if this one is too heavy."""
+        try:
+            return _retry(lambda: parcel_dict(geom, maps, calib, yrs, fr).getInfo(), stopped)
+        except TooHeavy:
+            return fetch_split(geom, maps, yrs, fr)
+
+    def fetch_split(geom, maps, yrs, fr):
+        """The same numbers as one request would give, from several smaller ones: first the
+        parcel-wide part and pictures on their own, then the years in halves."""
+        if fr is not None:
+            if not yrs:
+                raise ParcelError("Earth Engine ran out of memory on this parcel")
+            a = fetch_years(geom, maps, [], fr)
+            a["years"] = fetch_years(geom, maps, yrs, None)["years"]
+            return a
+        if len(yrs) <= 1:
+            raise ParcelError("Earth Engine ran out of memory on this parcel")
+        h = len(yrs) // 2
+        return {"years": fetch_years(geom, maps, yrs[:h], None)["years"] + fetch_years(geom, maps, yrs[h:], None)["years"]}
+
+    def fetch_group(items):
+        """{parcel index: numbers or the error} for a group, in one request when it fits."""
+        try:
+            got = _retry(lambda: ee.List([parcel_dict(g, m, calib, years, fr) for _, g, m, fr in items]).getInfo(), stopped)
+            return {i: r for (i, _, _, _), r in zip(items, got)}
+        except Fatal:
+            raise
+        except Exception as e:
+            if len(items) > 1:  # one heavy or broken parcel: split the group to find it
+                h = len(items) // 2
+                return {**fetch_group(items[:h]), **fetch_group(items[h:])}
+            i, g, m, fr = items[0]
+            if not isinstance(e, TooHeavy):
+                return {i: e}
+            try:
+                return {i: fetch_split(g, m, years, fr)}
+            except Fatal:
+                raise
+            except Exception as e2:
+                return {i: e2}
+
+    def fetch_heavy(item):
+        """A parcel with too many images for one request: the parcel-wide part and its years
+        in two-year pieces, all side by side."""
+        _, g, m, fr = item
+        pieces = [[], *[years[k:k + HEAVY_YEARS] for k in range(0, len(years), HEAVY_YEARS)]]
+        with ThreadPoolExecutor(len(pieces)) as ex:
+            jobs = [ex.submit(fetch_years, g, m, yrs, fr if n == 0 else None) for n, yrs in enumerate(pieces)]
+            parts = [j.result() for j in jobs]
+        out = parts[0]
+        out["years"] = [row for part in parts[1:] for row in part["years"]]
+        return out
+
+    def image_counts(items):
+        """Sentinel-2 images over each parcel in the last full year: {index: count}."""
+        y = last_year - 1
+        try:
+            n = _retry(lambda: ee.List([S2.filterBounds(g).filterDate(f"{y}-01-01", f"{last_year}-01-01").size()
+                                        for _, g, _, _ in items]).getInfo(), stopped)
+            return {it[0]: c for it, c in zip(items, n)}
+        except Fatal:
+            raise
+        except Exception as e:
+            print(f"  image count failed, checking the group as usual: {e}", flush=True)
+            return {}
+
+    photo_pool = ThreadPoolExecutor(PHOTO_WORKERS)
+
+    def start(i, geom, fr, r):
+        """Decision and land-cover pictures for one parcel whose numbers arrived; its photos
+        are sent off to download. Returns (result, photo jobs)."""
+        name, src, ring = parcels[i]
         d = decide(r, last_year)
         d.update(name=name, src=src, area=r["area"], centre=r["centre"], ring=ring)
-        d["pics"] = pictures(name, geom, maps, outdir, last_year, tick=lambda: tick(1))
-        tick(done=1)
-        return d
+        tick(NUMBER_UNITS, i=i)
+        d["pics"], jobs = {}, []
+        for y in (FIRST_YEAR, last_year):
+            f = f"p{i:04d}_map_{y}.png"
+            try:
+                land_map_png(r["cmap"][str(y)], ring, fr, os.path.join(outdir, f))
+                d["pics"][f"map_{y}"] = f
+            except Exception as e:  # a missing picture never blocks the verdict
+                print(f"  land-cover picture {y} of {name}: {e}", flush=True)
+            tick(1, i=i)
+            f = f"p{i:04d}_photo_{y}.png"
+            jobs.append((f"photo_{y}", f, photo_pool.submit(photo, geom, y, (r.get("vis") or {}).get(str(y)), fr,
+                                                            os.path.join(outdir, f), stopped)))
+        return d, jobs
 
-    print(f"Checking {len(parcels)} parcel(s), a few at a time...")
-    with ThreadPoolExecutor(4) as pool:
-        futures = [pool.submit(one, p) for p in parcels]
-        try:
-            results = [f.result() for f in futures]
-        except BaseException:
-            pool.shutdown(wait=False, cancel_futures=True)  # don't start the parcels still waiting
-            raise
+    def collect(i, d, jobs):
+        for key, f, job in jobs:
+            try:
+                job.result()
+                d["pics"][key] = f
+            except _Abort:
+                raise
+            except Exception as e:
+                print(f"  photo of {d['name']}: {e}", flush=True)
+            tick(1, i=i)
+        results[i] = d
+        tick(done=1, i=i)
+
+    def run_group(idx):
+        tick(started=len(idx))
+        items = []
+        for i in idx:
+            why = ring_problem(parcels[i][2])
+            if why:
+                give_up(i, why)
+                continue
+            geom = ee.Geometry.Polygon([parcels[i][2]])
+            items.append((i, geom, year_maps(geom, last_year, full, base), frame(parcels[i][2])))
+        if not items:
+            return
+        counts = image_counts(items)
+        heavy = {i for i, _, _, _ in items if counts.get(i, 0) > HEAVY_IMAGES}
+        light = [it for it in items if it[0] not in heavy]
+        got = fetch_group(light) if light else {}
+        for it in items:
+            if it[0] in heavy:
+                print(f"  {parcels[it[0]][0]}: {counts[it[0]]} images a year (overlapping tiles), "
+                      f"checking it in {HEAVY_YEARS}-year pieces", flush=True)
+                try:
+                    got[it[0]] = fetch_heavy(it)
+                except Fatal:
+                    raise
+                except Exception as e:
+                    got[it[0]] = e
+        started = []
+        for i, geom, _, fr in items:
+            r = got[i]
+            if isinstance(r, BaseException):
+                print(f"  {parcels[i][0]}: {r!r}", flush=True)
+                ee_errors.append(r)
+                give_up(i, "Earth Engine error: " + (str(r).strip() or r.__class__.__name__)[:200])
+                continue
+            try:
+                started.append((i,) + start(i, geom, fr, r))
+            except _Abort:
+                raise
+            except Exception as e:  # a bug or odd data in one parcel: report it, keep going
+                print(f"  {parcels[i][0]}: {e!r}", flush=True)
+                give_up(i, f"error while making the report ({e.__class__.__name__})")
+        for i, d, jobs in started:
+            collect(i, d, jobs)
+
+    groups = [list(range(k, min(k + GROUP, len(parcels)))) for k in range(0, len(parcels), GROUP)]
+    print(f"Checking {len(parcels)} parcel(s) in {len(groups)} group(s)...", flush=True)
+    pool = ThreadPoolExecutor(WORKERS)
+    try:
+        for f in as_completed([pool.submit(run_group, g) for g in groups]):
+            f.result()
+    except BaseException:
+        if not stop:
+            stop.append(None)  # tell the other threads to stop too
+        pool.shutdown(wait=False, cancel_futures=True)
+        photo_pool.shutdown(wait=False, cancel_futures=True)
+        if stop and stop[0] is not None:
+            raise stop[0]
+        raise
+    pool.shutdown()
+    photo_pool.shutdown()
+    if ee_errors and all(d.get("error") for d in results):
+        # Not one parcel worked: something is wrong with Earth Engine itself, so the check
+        # fails visibly (and can be run again) instead of ending as all "A person checks".
+        raise RuntimeError(f"Earth Engine failed on every parcel: {str(ee_errors[0])[:300]}")
     for d in results:
         print(f"\n== {d['name']}  ({d['src']})")
+        if d.get("error"):
+            print(f"   VERDICT: {d['verdict']}  ({d['reasons'][0][1]})")
+            continue
         print(f"   {round(d['area'])} m², {d['centre'][1]:.5f} N {d['centre'][0]:.5f} E")
         print("   year  trees m²  built m²")
         for y in sorted(d["trees"]):
@@ -560,27 +967,44 @@ def report(results, outdir, last_year, title=None):
     for d in results:
         lat, lng = d["centre"][1], d["centre"][0]
         reasons = "".join(f"<li>{html.escape(w)}</li>" for _, w in d["reasons"])
+        maps_link = (f'<a href="https://www.google.com/maps?q={lat:.6f},{lng:.6f}&amp;t=k&amp;z=18" target="_blank">'
+                     f'open in Google Maps (pin at the parcel centre)</a>')
+        if d.get("error"):
+            cards.append(f"""
+<section class="card">
+  <header><h2>{html.escape(d['name'])}</h2><span class="badge review">{d['verdict']}</span></header>
+  <p class="meta">{html.escape(d['src'])} · {maps_link}</p>
+  <ul class="reasons">{reasons}</ul>
+</section>""")
+            continue
         d["trees"] = {int(k): v for k, v in d["trees"].items()}
         d["built"] = {int(k): v for k, v in d["built"].items()}
         wet = {int(k): v for k, v in d.get("wet", {}).items()}
         rows = "".join(f"<tr><td>{y}</td><td>{round(d['trees'][y])}</td><td>{round(d['built'][y])}</td>"
                        f"<td>{wet.get(y, 0):.0%}</td></tr>" for y in sorted(d["trees"]))
         # Pictures go inside the page, so the one file can be shared.
-        p = {k: "data:image/png;base64," + base64.b64encode(open(os.path.join(outdir, f), "rb").read()).decode()
-             for k, f in d["pics"].items()}
+        p = {}
+        for k, f in d["pics"].items():
+            with open(os.path.join(outdir, f), "rb") as fh:
+                p[k] = "data:image/png;base64," + base64.b64encode(fh.read()).decode()
+
+        def fig(key, caption):
+            if key in p:
+                return f'<figure><img src="{p[key]}"><figcaption>{caption}</figcaption></figure>'
+            return f'<figure><div class="nopic">Picture not available</div><figcaption>{caption}</figcaption></figure>'
         cards.append(f"""
 <section class="card">
   <header><h2>{html.escape(d['name'])}</h2><span class="badge {colour[d['verdict']]}">{d['verdict']}</span></header>
   <p class="meta">{round(d['area'])} m² ({d['area'] / 4046.86:.2f} acres) · {html.escape(d['src'])} ·
-     <a href="https://www.google.com/maps?q={lat:.6f},{lng:.6f}&amp;t=k&amp;z=18" target="_blank">open in Google Maps (pin at the parcel centre)</a> ·     confidence {d['confidence']:.0%}</p>
+     {maps_link} ·     confidence {d['confidence']:.0%}</p>
   <p class="land"><b>Land type now ({d['land_now']['year']} so far):</b> {html.escape(land_text(d['land_now']))}<br>
      <span class="meta">Last full year ({d['land']['year']}): {html.escape(land_text(d['land']))}</span></p>
   <ul class="reasons">{reasons}</ul>
   <div class="grid">
-    <figure><img src="{p['photo_' + str(FIRST_YEAR)]}"><figcaption>Satellite, Oct–Dec {FIRST_YEAR}</figcaption></figure>
-    <figure><img src="{p['photo_' + str(last_year)]}"><figcaption>Satellite, Oct–Dec {last_year}</figcaption></figure>
-    <figure><img src="{p['map_' + str(FIRST_YEAR)]}"><figcaption>What the agent sees, {FIRST_YEAR}</figcaption></figure>
-    <figure><img src="{p['map_' + str(last_year)]}"><figcaption>What the agent sees, {last_year}</figcaption></figure>
+    {fig('photo_' + str(FIRST_YEAR), f'Satellite, Oct–Dec {FIRST_YEAR}')}
+    {fig('photo_' + str(last_year), f'Satellite, Oct–Dec {last_year}')}
+    {fig('map_' + str(FIRST_YEAR), f'What the agent sees, {FIRST_YEAR}')}
+    {fig('map_' + str(last_year), f'What the agent sees, {last_year}')}
   </div>
   <div class="numbers">{chart(d['trees'], d['area'])}
     <table><tr><th>Year</th><th>Trees m²</th><th>Built m²</th><th>Under water</th></tr>{rows}</table></div>
@@ -596,7 +1020,7 @@ header{{display:flex;justify-content:space-between;align-items:center;gap:8px}}
 .badge{{padding:3px 10px;border-radius:99px;font-weight:600}} .ok{{background:#e3f4e4;color:#1d6b2c}}
 .review{{background:#fdf1d6;color:#8a5a00}} .flag{{background:#fbe3e1;color:#a3261c}}
 .meta{{color:#666}} .grid{{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:8px}}
-figure{{margin:0}} img{{width:100%;border-radius:6px;image-rendering:auto}} figcaption{{font-size:12px;color:#666}}
+figure{{margin:0}} img{{width:100%;border-radius:6px;image-rendering:auto}} .nopic{{aspect-ratio:1;display:grid;place-items:center;background:#eee;border-radius:6px;color:#888}} figcaption{{font-size:12px;color:#666}}
 .numbers{{display:flex;flex-wrap:wrap;gap:16px;align-items:flex-start;margin-top:12px}}
 .chart{{width:360px;max-width:100%;font-size:10px;fill:#555}} table{{border-collapse:collapse;font-size:13px}}
 td,th{{border-bottom:1px solid #eee;padding:2px 10px;text-align:right}}

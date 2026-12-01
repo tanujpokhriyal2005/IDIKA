@@ -61,6 +61,23 @@ trees, crops, shrub, built-up, bare or water. The rules above turn the yearly ma
 verdict. Buildings come from Google Open Buildings (traced from 0.5 m imagery), and Global
 Forest Watch is a second opinion.
 
+## Speed (Dec 2026)
+
+About 20–30 s per parcel instead of ~5 min, with exactly the same numbers and verdicts
+(checked parcel by parcel against the old version):
+
+- Earth Engine retrains the random forest (~50 s) in every request that uses it, so
+  parcels go in groups of 6 per request (`LANDCHECK_GROUP`), 3 groups at a time
+  (`LANDCHECK_WORKERS`), and the land-cover pictures come from the same request (drawn
+  locally) instead of retraining for each picture.
+- The training points travel as text, one line per point: as 3,600 separate features
+  every request needed ~270 MB just to write, which killed the server's worker (700 MB).
+- Parcels where several Sentinel-2 tiles overlap (300+ images a year) are found with a
+  quick count and checked alone in two-year pieces; a request that runs out of memory is
+  split and retried; a parcel that still can't be checked shows as "A person checks"
+  with the reason, and the rest of the upload carries on.
+- The dashboard takes at most 50 parcels per upload.
+
 ## Limits of this version
 
 - The model learned from 7,336 points where two global maps agree (ESA WorldCover and
