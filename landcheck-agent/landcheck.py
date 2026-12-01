@@ -960,6 +960,33 @@ def chart(trees, area):
             f'<line x1="{left}" x2="{w}" y1="{h - 18}" y2="{h - 18}" stroke="#999"/>{bars}</svg>')
 
 
+def parcel_kml(name, ring):
+    """One parcel's boundary as a small KML file (opens in Google Earth with the outline)."""
+    pts = list(ring)
+    if pts and pts[0] != pts[-1]:
+        pts.append(pts[0])
+    coords = " ".join(f"{x!r},{y!r},0" for x, y in pts)
+    n = html.escape(name)
+    return ('<?xml version="1.0" encoding="UTF-8"?>\n<kml xmlns="http://www.opengis.net/kml/2.2"><Document>'
+            f'<name>{n}</name><Style id="edge"><LineStyle><color>ff00ffff</color><width>3</width></LineStyle>'
+            '<PolyStyle><fill>0</fill></PolyStyle></Style>'
+            f'<Placemark><name>{n}</name><styleUrl>#edge</styleUrl><Polygon><outerBoundaryIs><LinearRing>'
+            f'<coordinates>{coords}</coordinates></LinearRing></outerBoundaryIs></Polygon></Placemark>'
+            '</Document></kml>\n')
+
+
+def kml_link(d):
+    """'Download KML' link for one parcel, with the file inside the link (the report stays
+    one self-contained page)."""
+    import base64
+    if len(d.get("ring") or []) < 3:
+        return ""
+    data = base64.b64encode(parcel_kml(d["name"], d["ring"]).encode("utf-8")).decode()
+    file = (re.sub(r"[^A-Za-z0-9_-]+", "_", d["name"]).strip("_") or "parcel")[:80] + ".kml"
+    return (f' · <a href="data:application/vnd.google-earth.kml+xml;base64,{data}" download="{file}">'
+            f'download KML (opens in Google Earth)</a>')
+
+
 def report(results, outdir, last_year, title=None):
     import base64
     colour = {"Approve": "ok", "A person checks": "review", "Flag": "flag"}
@@ -968,7 +995,7 @@ def report(results, outdir, last_year, title=None):
         lat, lng = d["centre"][1], d["centre"][0]
         reasons = "".join(f"<li>{html.escape(w)}</li>" for _, w in d["reasons"])
         maps_link = (f'<a href="https://www.google.com/maps?q={lat:.6f},{lng:.6f}&amp;t=k&amp;z=18" target="_blank">'
-                     f'open in Google Maps (pin at the parcel centre)</a>')
+                     f'open in Google Maps (pin at the parcel centre)</a>' + kml_link(d))
         if d.get("error"):
             cards.append(f"""
 <section class="card">
