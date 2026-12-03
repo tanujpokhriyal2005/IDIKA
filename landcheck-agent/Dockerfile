@@ -5,7 +5,7 @@ FROM python:3.13-slim
 WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
-COPY landcheck.py worker.py training_2021.json calibration.json ./
+COPY landcheck.py worker.py training_2021.json training_south.json calibration.json ./
 ENV PYTHONUNBUFFERED=1 PYTHONIOENCODING=utf-8
 USER nobody
 CMD ["python", "worker.py"]

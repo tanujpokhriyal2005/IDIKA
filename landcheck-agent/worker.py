@@ -64,9 +64,9 @@ class Progress:
         self.t0 = time.time()
         self.state = {"units": 0, "total": parcels * landcheck.UNITS_PER_PARCEL, "done": 0, "started": 0, "parcels": parcels}
         # Parcels go to Earth Engine in groups, a few groups at a time; a round of groups
-        # takes about three minutes.
+        # takes about five minutes.
         groups = math.ceil(parcels / landcheck.GROUP)
-        self.expected = 30 + math.ceil(groups / landcheck.WORKERS) * 180
+        self.expected = 30 + math.ceil(groups / landcheck.WORKERS) * 300
         self.shown = 0
         self.stopped = False
         self.halt = threading.Event()
