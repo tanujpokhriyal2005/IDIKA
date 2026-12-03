@@ -86,6 +86,9 @@ EMB = ee.ImageCollection("GOOGLE/SATELLITE_EMBEDDING/V1/ANNUAL")
 DW = ee.ImageCollection("GOOGLE/DYNAMICWORLD/V1")
 GFC = ee.Image("UMD/hansen/global_forest_change_2025_v1_13")
 BUILDINGS = ee.FeatureCollection("GOOGLE/Research/open-buildings/v3/polygons")
+# Meta's 1 m canopy height map (from imagery of about 2018-2020): sees single trees and
+# orchards that the 10 m model can miss. Used as a baseline witness, not by the model.
+META = ee.ImageCollection("projects/meta-forest-monitoring-okw37/assets/CanopyHeight").mosaic()
 
 
 # ---------- features ----------
@@ -389,6 +392,10 @@ def parcel_dict(geom, maps, calib, years, fr=None):
             # come from the model.
             "dry_green": area.updateMask(s2_clear(geom, f"{y}-02-01", f"{y}-06-01").select("ndvi").median().gt(0.5))
                              .reduceRegion(ee.Reducer.sum(), geom, 10).get("area"),
+            # Google Dynamic World's tree area this year (its most common label per pixel):
+            # a second, independent opinion on where the trees are.
+            "dw_trees": area.updateMask(DW.filterBounds(geom).filterDate(y0, y1).select("label").mode().eq(1))
+                            .reduceRegion(ee.Reducer.sum(), geom, 10).get("area"),
         }
         if y >= last - 1:
             # Average calibrated chance of each land type over the parcel (latest two years).
@@ -409,6 +416,7 @@ def parcel_dict(geom, maps, calib, years, fr=None):
         "bld_conf": b.aggregate_mean("confidence"),
         "bld_m2": b.map(lambda x: x.set("a", x.geometry().intersection(geom, 1).area(1))).aggregate_sum("a"),
         "bld_inner_n": b.filterBounds(inner).size(),
+        "meta_trees": area.updateMask(META.gte(3)).reduceRegion(ee.Reducer.sum(), geom, 1.2, maxPixels=1e9).get("area"),
         "vis": {str(y): rgb_composite(geom, y).reduceRegion(ee.Reducer.percentile([2, 98]), box, 10)
                 for y in (FIRST_YEAR, last)},
         "cmap": {str(y): classes(maps[y][0]).rename("c").reproject(grid)
@@ -434,13 +442,18 @@ def witnesses(yrs, before, after):
     gb = _median(yrs[y].get("dry_green") for y in before)
     ga = [yrs[y].get("dry_green") for y in after if yrs[y].get("dry_green") is not None]
     green = (gb - max(ga)) if gb is not None and ga else None
-    return radar, green
+    db = _median(yrs[y].get("dw_trees") for y in before)
+    da = [yrs[y].get("dw_trees") for y in after if yrs[y].get("dw_trees") is not None]
+    dw = (db - max(da)) if db is not None and da else None
+    return radar, green, dw
 
 
-def confirmed(radar, green, gfw, loss):
-    """A second witness agrees that trees were lost."""
+def confirmed(radar, green, gfw, loss, dw=None):
+    """A second witness agrees that trees were lost: radar, dry-season greenness, Global
+    Forest Watch, or Dynamic World's tree area dropping as well."""
+    big = max(IGNORE_M2, 0.5 * loss)
     return ((radar is not None and radar >= RADAR_DROP) or gfw >= IGNORE_M2
-            or (green is not None and green >= max(IGNORE_M2, 0.5 * loss)))
+            or (green is not None and green >= big) or (dw is not None and dw >= big))
 
 
 def decide(r, last_year):
@@ -458,15 +471,26 @@ def decide(r, last_year):
       count only when they really overlap the parcel: bare dry soil is often read as built-up;
     - trees cut that grew back, and changes only along the edge, are notes, not reviews."""
     yrs = {y["year"]: y for y in r["years"]}
-    trees = {y: (v["m2"].get("trees") or 0) for y, v in yrs.items()}
+    model_trees = {y: (v["m2"].get("trees") or 0) for y, v in yrs.items()}
+    dwt = {y: (v.get("dw_trees") or 0) for y, v in yrs.items()}
+    # Trees that the model or Dynamic World sees: the model alone misses some orchards
+    # (it has read dense canopy as built-up), and Dynamic World alone misses young trees.
+    trees = {y: max(model_trees[y], dwt[y]) for y in model_trees}
     built = {y: (v["m2"].get("built") or 0) for y, v in yrs.items()}
     inner = {y: (v["inner_trees"] or 0) for y, v in yrs.items()}
     early = [FIRST_YEAR, FIRST_YEAR + 1, FIRST_YEAR + 2]
     recent = [y for y in (last_year - 2, last_year - 1, last_year) if y in trees]
-    base = _median(trees[y] for y in early)
+    model_base = _median(model_trees[y] for y in early)
+    # The baseline: trees that were there in 2017-19, by the model or by Meta's 1 m canopy map
+    # (Dynamic World's 2017-18 years are too sparse to set it on their own; it is a witness).
+    # Only these can count as cleared: trees that grew up later and were removed are not a
+    # clearing of the land as it was.
+    base = max(model_base, r.get("meta_trees") or 0)
     now = max(trees[y] for y in recent)          # the best recent year: a real clearing stays low
     loss = max(base - now, 0)
-    inner_loss = max(_median(inner[y] for y in early) - max(inner[y] for y in recent), 0)
+    # Edge-only test: possible only where the model itself saw the trees.
+    edge_known = model_base >= 0.5 * base if base else True
+    inner_loss = max(_median(inner[y] for y in early) - max(inner[y] for y in recent), 0) if edge_known else loss
     drop_year = next((y for y in sorted(trees) if y > FIRST_YEAR and trees[y] <= base - loss / 2
                       and all(trees[z] <= base - loss / 2 for z in trees if z >= y)), None) if loss >= IGNORE_M2 else None
     gfw = r["gfw"] or 0
@@ -501,10 +525,11 @@ def decide(r, last_year):
     share = loss / base if base else 0
     before = [y for y in trees if y < drop_year] if drop_year else early
     after = [y for y in trees if y >= drop_year] if drop_year else recent
-    radar, green = witnesses(yrs, before, after)
-    sure_loss = confirmed(radar, green, gfw, loss)
+    radar, green, dwd = witnesses(yrs, before, after)
+    sure_loss = confirmed(radar, green, gfw, loss, dwd)
     proof = "; ".join(p for p in (f"radar {radar:.1f} dB lower" if radar is not None and radar >= RADAR_DROP else "",
                                   f"{round(green)} m² less green in the dry season" if green is not None and green >= IGNORE_M2 else "",
+                                  f"Dynamic World sees {round(dwd)} m² fewer trees" if dwd is not None and dwd >= IGNORE_M2 else "",
                                   f"Global Forest Watch {round(gfw)} m²" if gfw >= IGNORE_M2 else "") if p)
     if loss >= FLAG_M2 or (loss >= IGNORE_M2 and share >= FLAG_SHARE):
         when = f" around {drop_year}" if drop_year else ""
@@ -523,14 +548,16 @@ def decide(r, last_year):
     # A clearing in the latest year: compared with the three years before it.
     prev = [y for y in (last_year - 3, last_year - 2, last_year - 1) if y in trees]
     recent_drop = (_median(trees[y] for y in prev) - trees[last_year]) if prev and last_year in trees else 0
+    recent_drop = min(recent_drop, base)  # only trees that were already there in 2017-19
     if (not any(l == "flag" for l, _ in found) and covered_y.get(last_year, 0) >= 0.8
             and (recent_drop >= FLAG_M2 or (recent_drop >= IGNORE_M2 and recent_drop >= FLAG_SHARE * max(trees[y] for y in prev)))):
         prev_inner = _median(inner[y] for y in prev)
-        r_radar, r_green = witnesses(yrs, prev, [last_year])
+        r_radar, r_green, r_dw = witnesses(yrs, prev, [last_year])
         steady = min(trees[y] for y in prev) >= 0.6 * max(trees[y] for y in prev)
         # A clearing this year has to show outside the model too: the dry-season green area
         # gone, or a clear radar drop (1.5 dB; smaller changes happen with crops and rain).
         recent_proof = ((r_green is not None and r_green >= max(IGNORE_M2, 0.5 * recent_drop))
+                        or (r_dw is not None and r_dw >= max(IGNORE_M2, 0.5 * recent_drop))
                         or (r_radar is not None and r_radar >= 1.5))
         if prev_inner - inner[last_year] < IGNORE_M2 / 2:
             found.append(("ok", f"tree cover fell by {round(recent_drop)} m² in {last_year}, only along the edge"))
@@ -585,7 +612,9 @@ def decide(r, last_year):
         verdict, found = "Approve", [("ok", "no lasting tree loss and no building inside")]
     else:
         verdict, found = "A person checks", [("review", f"nothing found, but confidence only {conf:.0%}")]
-    return {"verdict": verdict, "reasons": found + notes, "confidence": conf, "trees": trees, "built": built,
+    sources = {"model_trees": model_trees, "dw_trees": dwt,
+               "dry_green": {y: v.get("dry_green") for y, v in yrs.items()}, "meta_trees": r.get("meta_trees")}
+    return {**sources, "verdict": verdict, "reasons": found + notes, "confidence": conf, "trees": trees, "built": built,
             "base": base, "now": now, "loss": loss, "drop_year": drop_year, "gfw": gfw, "covered": covered,
             "land": land, "land_now": land_now, "wet": wet, "vh": {y: v.get("vh") for y, v in yrs.items()}}
 
@@ -1108,8 +1137,14 @@ def report(results, outdir, last_year, title=None):
         d["trees"] = {int(k): v for k, v in d["trees"].items()}
         d["built"] = {int(k): v for k, v in d["built"].items()}
         wet = {int(k): v for k, v in d.get("wet", {}).items()}
-        rows = "".join(f"<tr><td>{y}</td><td>{round(d['trees'][y])}</td><td>{round(d['built'][y])}</td>"
-                       f"<td>{wet.get(y, 0):.0%}</td></tr>" for y in sorted(d["trees"]))
+        # Each source side by side, so a person can see where they agree.
+        def col(key):
+            return {int(k): v for k, v in (d.get(key) or {}).items()}
+        agent_t, dw_t, green = col("model_trees") or d["trees"], col("dw_trees"), col("dry_green")
+        cell = lambda v: "–" if v is None else str(round(v))
+        rows = "".join(f"<tr><td>{y}</td><td>{cell(agent_t.get(y))}</td><td>{cell(dw_t.get(y))}</td>"
+                       f"<td>{cell(green.get(y))}</td><td>{wet.get(y, 0):.0%}</td></tr>" for y in sorted(d["trees"]))
+        meta = d.get("meta_trees")
         # Pictures go inside the page, so the one file can be shared.
         p = {}
         for k, f in d["pics"].items():
@@ -1135,8 +1170,8 @@ def report(results, outdir, last_year, title=None):
     {fig('map_' + str(last_year), f'What the agent sees, {last_year}')}
   </div>
   <div class="numbers">{chart(d['trees'], d['area'])}
-    <table><tr><th>Year</th><th>Trees m²</th><th>Built m²</th><th>Under water</th></tr>{rows}</table></div>
-  <p class="meta">Global Forest Watch loss since 2017: {round(d['gfw'])} m² · tree cover {round(d['base'])} m² in {FIRST_YEAR}–{FIRST_YEAR + 2}, best recent year {round(d['now'])} m²</p>
+    <table><tr><th>Year</th><th>Trees m² (agent)</th><th>Trees m² (Dynamic World)</th><th>Green in dry season m²</th><th>Under water</th></tr>{rows}</table></div>
+  <p class="meta">{"Meta 1 m tree map (about 2019): " + str(round(meta)) + " m² · " if meta is not None else ""}Global Forest Watch loss since 2017: {round(d['gfw'])} m² · tree cover {round(d['base'])} m² in {FIRST_YEAR}–{FIRST_YEAR + 2}, best recent year {round(d['now'])} m²</p>
 </section>""")
     legend = "".join(f'<span><i style="background:#{c}"></i>{n}</span>' for n, c in zip(CLASSES, PALETTE))
     page = f"""<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
