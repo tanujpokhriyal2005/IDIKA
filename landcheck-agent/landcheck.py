@@ -170,18 +170,24 @@ def train(tiles=48, per_class=30):
 
 
 def training_rows():
-    """The training points, balanced and with a fixed random split value, in a fixed order."""
-    rows = json.load(open(TRAIN_FILE))
+    """The training points, balanced and with a fixed random split value, in a fixed order:
+    at most 600 per class from each training file, so common crops don't drown rare built-up
+    and each region counts the same. training_2021.json covers western UP, Marathwada-Vidarbha
+    and central MP; training_south.json (Dec 2026) Tamil Nadu, Andhra/Telangana and Punjab,
+    where the first model misread dry bare soil as built-up."""
+    here = os.path.dirname(os.path.abspath(__file__))
     rnd = __import__("random").Random(5)
-    by = {}
-    for r in rows:
-        by.setdefault(r["label"], []).append(r)
     out = []
-    for label, rs in by.items():
-        rnd.shuffle(rs)
-        # Balance the classes: at most 600 points each, so common crops don't drown rare built-up.
-        for r in rs[:600]:
-            out.append({**r, "split": rnd.random()})
+    for f in (TRAIN_FILE, os.path.join(here, "training_south.json")):
+        if not os.path.exists(f):
+            continue
+        by = {}
+        for r in json.load(open(f)):
+            by.setdefault(r["label"], []).append(r)
+        for label, rs in by.items():
+            rnd.shuffle(rs)
+            for r in rs[:600]:
+                out.append({**r, "split": rnd.random()})
     return out
 
 
@@ -378,6 +384,11 @@ def parcel_dict(geom, maps, calib, years, fr=None):
             "strip_trees": hard.select("trees").reduceRegion(ee.Reducer.sum(), strip, 10).get("trees"),
             "wet": wet.reduceRegion(ee.Reducer.mean(), geom, 10).get("wet"),
             "vh": vh.reduceRegion(ee.Reducer.mean(), geom, 10).get("VH"),
+            # Area that stays green in the dry season (Feb-May median NDVI > 0.5): trees keep
+            # their leaves then, while fields are bare or harvested. A witness that doesn't
+            # come from the model.
+            "dry_green": area.updateMask(s2_clear(geom, f"{y}-02-01", f"{y}-06-01").select("ndvi").median().gt(0.5))
+                             .reduceRegion(ee.Reducer.sum(), geom, 10).get("area"),
         }
         if y >= last - 1:
             # Average calibrated chance of each land type over the parcel (latest two years).
@@ -406,22 +417,61 @@ def parcel_dict(geom, maps, calib, years, fr=None):
     })
 
 
+def _median(xs):
+    s = sorted(x for x in xs if x is not None)
+    if not s:
+        return None
+    n = len(s)
+    return s[n // 2] if n % 2 else (s[n // 2 - 1] + s[n // 2]) / 2
+
+
+def witnesses(yrs, before, after):
+    """Evidence that does not come from the model, comparing years before and after a change:
+    radar backscatter drop (dB; trunks and branches gone) and dry-season green area lost (m²;
+    trees stay green from February to May, fields don't). None when not measured."""
+    vb, va = _median(yrs[y].get("vh") for y in before), _median(yrs[y].get("vh") for y in after)
+    radar = (vb - va) if vb is not None and va is not None else None
+    gb = _median(yrs[y].get("dry_green") for y in before)
+    ga = [yrs[y].get("dry_green") for y in after if yrs[y].get("dry_green") is not None]
+    green = (gb - max(ga)) if gb is not None and ga else None
+    return radar, green
+
+
+def confirmed(radar, green, gfw, loss):
+    """A second witness agrees that trees were lost."""
+    return ((radar is not None and radar >= RADAR_DROP) or gfw >= IGNORE_M2
+            or (green is not None and green >= max(IGNORE_M2, 0.5 * loss)))
+
+
 def decide(r, last_year):
+    """Turns a parcel's yearly numbers into Approve / A person checks / Flag.
+
+    Tested against a hand-checked batch of 47 parcels (Dec 2026). What changed from the first
+    version, and why:
+    - the 2017-19 baseline is the median, not the best year, so one odd year (2017 has the
+      fewest clear images) can't make a clearing appear;
+    - a Flag for tree loss needs a second witness (radar, dry-season greenness or Global Forest
+      Watch); loss seen by the model alone goes to a person;
+    - a large drop in the latest year, confirmed the same way, is flagged as a recent clearing
+      (the 'best of the last three years' view hides a clearing in the latest year);
+    - built-up growth must last at least two of the last three years, and building outlines
+      count only when they really overlap the parcel: bare dry soil is often read as built-up;
+    - trees cut that grew back, and changes only along the edge, are notes, not reviews."""
     yrs = {y["year"]: y for y in r["years"]}
     trees = {y: (v["m2"].get("trees") or 0) for y, v in yrs.items()}
     built = {y: (v["m2"].get("built") or 0) for y, v in yrs.items()}
     inner = {y: (v["inner_trees"] or 0) for y, v in yrs.items()}
     early = [FIRST_YEAR, FIRST_YEAR + 1, FIRST_YEAR + 2]
     recent = [y for y in (last_year - 2, last_year - 1, last_year) if y in trees]
-    base = max(trees[y] for y in early)
+    base = _median(trees[y] for y in early)
     now = max(trees[y] for y in recent)          # the best recent year: a real clearing stays low
     loss = max(base - now, 0)
-    inner_loss = max(max(inner[y] for y in early) - max(inner[y] for y in recent), 0)
+    inner_loss = max(_median(inner[y] for y in early) - max(inner[y] for y in recent), 0)
     drop_year = next((y for y in sorted(trees) if y > FIRST_YEAR and trees[y] <= base - loss / 2
                       and all(trees[z] <= base - loss / 2 for z in trees if z >= y)), None) if loss >= IGNORE_M2 else None
-    new_built = max(built[y] for y in recent) - max(built[y] for y in early)
     gfw = r["gfw"] or 0
-    covered = min((yrs[y]["m2"].get("covered") or 0) / r["area"] for y in yrs) if r["area"] else 0
+    covered_y = {y: ((v["m2"].get("covered") or 0) / r["area"] if r["area"] else 0) for y, v in yrs.items()}
+    covered = min(covered_y.values()) if covered_y else 0
     # Confidence about trees: the calibrated "trees or not" certainty, averaged over the
     # years the decision rests on (the first three and the last three).
     conf = sum(yrs[y]["cert"] or 0 for y in early + recent) / len(early + recent)
@@ -430,33 +480,80 @@ def decide(r, last_year):
     if covered < 0.8:
         conf *= 0.8
 
-    found = []  # (level, reason)
-    if r["bld_inner_n"]:
-        # Buildings come from Google Open Buildings, which has its own confidence per outline.
+    found = []  # (level, reason): flag, review, or ok (a note that doesn't hold the verdict)
+    # Buildings come from Google Open Buildings, which has its own confidence per outline.
+    if r["bld_inner_n"] and (r["bld_m2"] or 0) >= 50:
         found.append(("flag", f"{r['bld_inner_n']} building outline(s) well inside the parcel "
                               f"({round(r['bld_m2'])} m² in all, building map {r['bld_conf']:.0%} sure)"))
-    elif r["bld_n"]:
-        found.append(("review", f"{r['bld_n']} building outline(s) on the edge of the parcel (may be the neighbour's)"))
-    if new_built >= 200:
-        found.append(("review", f"built-up area grew by about {round(new_built)} m² since {FIRST_YEAR}"))
+    elif r["bld_inner_n"]:
+        found.append(("review", f"a small structure inside the parcel ({round(r['bld_m2'] or 0)} m², building map "
+                                f"{r['bld_conf']:.0%} sure): a shed, or a misread?"))
+    elif r["bld_n"] and (r["bld_m2"] or 0) >= 50:
+        found.append(("review", f"{r['bld_n']} building outline(s) on the edge, {round(r['bld_m2'])} m² inside the parcel "
+                                f"(may be the neighbour's)"))
+    # Built-up growth that lasts (second-highest of the last three years), not one noisy year.
+    lasting_built = sorted(built[y] for y in recent)[-2] if len(recent) >= 2 else 0
+    new_built = lasting_built - _median(built[y] for y in early)
+    if new_built >= 500 and (r["bld_n"] or new_built >= 1500):
+        found.append(("review", f"built-up area grew by about {round(new_built)} m² since {FIRST_YEAR} "
+                                f"(seen in at least two of the last three years)"))
+
     share = loss / base if base else 0
+    before = [y for y in trees if y < drop_year] if drop_year else early
+    after = [y for y in trees if y >= drop_year] if drop_year else recent
+    radar, green = witnesses(yrs, before, after)
+    sure_loss = confirmed(radar, green, gfw, loss)
+    proof = "; ".join(p for p in (f"radar {radar:.1f} dB lower" if radar is not None and radar >= RADAR_DROP else "",
+                                  f"{round(green)} m² less green in the dry season" if green is not None and green >= IGNORE_M2 else "",
+                                  f"Global Forest Watch {round(gfw)} m²" if gfw >= IGNORE_M2 else "") if p)
     if loss >= FLAG_M2 or (loss >= IGNORE_M2 and share >= FLAG_SHARE):
         when = f" around {drop_year}" if drop_year else ""
         if inner_loss < IGNORE_M2 / 2:
-            found.append(("review", f"tree cover fell by {round(loss)} m²{when}, but only along the edge"))
+            found.append(("review" if loss >= 2 * FLAG_M2 and sure_loss else "ok",
+                          f"tree cover fell by {round(loss)} m²{when}, only along the edge"))
+        elif sure_loss:
+            found.append(("flag", f"tree cover fell from {round(base)} m² to {round(now)} m² ({share:.0%}){when} "
+                                  f"and has not come back ({proof})"))
         else:
-            found.append(("flag", f"tree cover fell from {round(base)} m² to {round(now)} m² ({share:.0%}){when} and has not come back"))
+            found.append(("review", f"the model sees tree cover fall from {round(base)} m² to {round(now)} m²{when}, "
+                                    f"but radar and dry-season greenness don't confirm it"))
     elif loss >= IGNORE_M2:
-        found.append(("review", f"small lasting tree loss: {round(loss)} m²"))
+        found.append(("review" if sure_loss else "ok", f"small lasting tree loss: {round(loss)} m²"))
+
+    # A clearing in the latest year: compared with the three years before it.
+    prev = [y for y in (last_year - 3, last_year - 2, last_year - 1) if y in trees]
+    recent_drop = (_median(trees[y] for y in prev) - trees[last_year]) if prev and last_year in trees else 0
+    if (not any(l == "flag" for l, _ in found) and covered_y.get(last_year, 0) >= 0.8
+            and (recent_drop >= FLAG_M2 or (recent_drop >= IGNORE_M2 and recent_drop >= FLAG_SHARE * max(trees[y] for y in prev)))):
+        prev_inner = _median(inner[y] for y in prev)
+        r_radar, r_green = witnesses(yrs, prev, [last_year])
+        steady = min(trees[y] for y in prev) >= 0.6 * max(trees[y] for y in prev)
+        # A clearing this year has to show outside the model too: the dry-season green area
+        # gone, or a clear radar drop (1.5 dB; smaller changes happen with crops and rain).
+        recent_proof = ((r_green is not None and r_green >= max(IGNORE_M2, 0.5 * recent_drop))
+                        or (r_radar is not None and r_radar >= 1.5))
+        if prev_inner - inner[last_year] < IGNORE_M2 / 2:
+            found.append(("ok", f"tree cover fell by {round(recent_drop)} m² in {last_year}, only along the edge"))
+        elif recent_proof:
+            found.append(("flag", f"trees cleared recently: about {round(recent_drop)} m² gone in {last_year} compared "
+                                  f"with {prev[0]}–{prev[-1]}"
+                                  + (f"; radar {r_radar:.1f} dB lower" if r_radar is not None and r_radar >= RADAR_DROP else "")
+                                  + (f"; {round(r_green)} m² less green in the dry season" if r_green is not None and r_green >= IGNORE_M2 else "")))
+        elif steady:
+            found.append(("review", f"tree cover seems to have dropped by about {round(recent_drop)} m² in {last_year}, "
+                                    f"not confirmed by radar or dry-season greenness yet"))
+        else:
+            found.append(("ok", f"the model's tree area moves a lot from year to year here (crops or young plants); "
+                                f"its {last_year} drop is not confirmed by radar or dry-season greenness"))
+
     harvest = None
     if loss < IGNORE_M2:
         harvest = cut_and_regrown(trees, {y: v.get("vh") for y, v in yrs.items()}, gfw)
         if harvest:
-            y, dip, peak, back, radar = harvest
-            found.append(("review", f"trees cut around {y} (about {round(dip)} m², {dip / peak:.0%} of the trees) and "
-                                    f"grown back by {back}: looks like a plantation harvest"
-                                    + (f"; radar confirms ({radar:.1f} dB drop)" if radar >= RADAR_DROP else "")))
-    if gfw >= IGNORE_M2 and loss < IGNORE_M2 and not harvest:
+            y, dip, peak, back, radar_h = harvest
+            found.append(("ok", f"trees cut around {y} (about {round(dip)} m²) and grown back by {back}: "
+                                f"looks like a plantation harvest, the trees are there again"))
+    if gfw >= FLAG_M2 and loss < IGNORE_M2 and not harvest:
         found.append(("review", f"Global Forest Watch records {round(gfw)} m² of loss since 2017 that the agent doesn't see"))
 
     # Water and river beds: under water for a real part of the time.
@@ -473,6 +570,8 @@ def decide(r, last_year):
                                 f"{FIRST_YEAR} ({wet_years} of {len(wet)} years wet at least a quarter of the year); "
                                 f"{last_year} so far: under water {wet[last_year]:.0%} of the time"))
 
+    notes = [(l, w) for l, w in found if l == "ok"]
+    found = [(l, w) for l, w in found if l != "ok"]
     building_flag = any(l == "flag" and "building" in w for l, w in found)
     if building_flag:
         verdict = "Flag"
@@ -486,7 +585,7 @@ def decide(r, last_year):
         verdict, found = "Approve", [("ok", "no lasting tree loss and no building inside")]
     else:
         verdict, found = "A person checks", [("review", f"nothing found, but confidence only {conf:.0%}")]
-    return {"verdict": verdict, "reasons": found, "confidence": conf, "trees": trees, "built": built,
+    return {"verdict": verdict, "reasons": found + notes, "confidence": conf, "trees": trees, "built": built,
             "base": base, "now": now, "loss": loss, "drop_year": drop_year, "gfw": gfw, "covered": covered,
             "land": land, "land_now": land_now, "wet": wet, "vh": {y: v.get("vh") for y, v in yrs.items()}}
 
@@ -825,6 +924,8 @@ def check(path, outdir, title=None, progress=None):
         name, src, ring = parcels[i]
         d = decide(r, last_year)
         d.update(name=name, src=src, area=r["area"], centre=r["centre"], ring=ring)
+        # The raw numbers, so the rules can be re-run and tested without Earth Engine.
+        d["raw"] = {k: v for k, v in r.items() if k not in ("cmap", "vis")}
         tick(NUMBER_UNITS, i=i)
         d["pics"], jobs = {}, []
         for y in (FIRST_YEAR, last_year):

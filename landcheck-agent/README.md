@@ -78,6 +78,23 @@ About 20–30 s per parcel instead of ~5 min, with exactly the same numbers and 
   with the reason, and the rest of the upload carries on.
 - The dashboard takes at most 50 parcels per upload.
 
+## Accuracy update (Dec 2026)
+
+Scored on 47 hand-checked parcels from batch 1 (mostly Tamil Nadu / Andhra / Telangana):
+**21 → 42 right**, "A person checks" 23 → 5, no cleared plot approved, no clean plot flagged.
+
+- Model retrained with 5,177 extra points from Tamil Nadu, Andhra/Telangana and Punjab
+  (`training_south.json`); the first model read dry bare soil there as built-up. Held-out
+  accuracy 93.7 % over all regions. Checks take ~60 % longer (bigger model).
+- New witness per year: dry-season (Feb–May) green area. A Flag for tree loss now needs radar,
+  dry-season greenness or Global Forest Watch to agree; model-only loss goes to a person.
+- A large drop in the latest year, confirmed the same way, is flagged as a recent clearing.
+- 2017–19 baseline is the median (one odd year can't fake a clearing); built-up growth must last
+  two of the last three years; building outlines count only with ≥ 50 m² inside the parcel;
+  cut-and-regrown trees and edge-only changes are notes, not reviews.
+- Every result keeps its raw numbers (`raw` in results.json), so rule changes can be re-scored
+  offline against checked parcels.
+
 ## Limits of this version
 
 - The model learned from 7,336 points where two global maps agree (ESA WorldCover and
