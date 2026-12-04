@@ -95,6 +95,20 @@ Scored on 47 hand-checked parcels from batch 1 (mostly Tamil Nadu / Andhra / Tel
 - Every result keeps its raw numbers (`raw` in results.json), so rule changes can be re-scored
   offline against checked parcels.
 
+## V4: strict flags (Dec 2026)
+
+A wrong Flag hurts a farmer, so a tree-loss Flag now needs all three:
+- at least 1,000 m² of trees gone (no more "100 % of a small patch");
+- two independent sources agreeing: radar ≥ 1.5 dB lower, Dynamic World tree drop,
+  dry-season green area gone, or Global Forest Watch;
+- Meta's 1 m map showing tall trees (≥ 3 m) there around 2019 for at least half the loss
+  (cut shrubs are not deforestation).
+
+One source → a person checks; nothing outside the model → only a note. Built-up growth needs a
+building outline or Dynamic World's built-up area growing too. Flags show "N independent
+sources agree" instead of the model's pixel certainty. Batch 1 (user's answers): 44/47, no
+false flags; batch-2 reports (1648y, 2425sat, 3814ram, 3943Jar) all right.
+
 ## Limits of this version
 
 - The model learned from 7,336 points where two global maps agree (ESA WorldCover and

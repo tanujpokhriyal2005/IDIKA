@@ -61,6 +61,7 @@ IGNORE_M2, FLAG_M2, FLAG_SHARE = 300, 1000, 0.20
 SURE = 0.80  # below this the agent asks a person instead of deciding
 WET_SHARE = 0.25   # under water this share of the time (or more) = water body or river bed
 RADAR_DROP = 0.5   # dB lower radar than in the other years = trees really were felled that year
+STRONG_RADAR = 1.5  # radar drop that counts as a witness for a Flag (year-to-year noise is about 1 dB)
 
 S2_BANDS = ["B2", "B3", "B4", "B5", "B6", "B7", "B8", "B8A", "B11", "B12"]
 SEASONS = {"jfm": ("01-01", "04-01"), "amj": ("04-01", "07-01"), "ond": ("10-01", "12-31")}
@@ -396,6 +397,8 @@ def parcel_dict(geom, maps, calib, years, fr=None):
             # a second, independent opinion on where the trees are.
             "dw_trees": area.updateMask(DW.filterBounds(geom).filterDate(y0, y1).select("label").mode().eq(1))
                             .reduceRegion(ee.Reducer.sum(), geom, 10).get("area"),
+            "dw_built": area.updateMask(DW.filterBounds(geom).filterDate(y0, y1).select("label").mode().eq(6))
+                            .reduceRegion(ee.Reducer.sum(), geom, 10).get("area"),
         }
         if y >= last - 1:
             # Average calibrated chance of each land type over the parcel (latest two years).
@@ -454,6 +457,21 @@ def confirmed(radar, green, gfw, loss, dw=None):
     big = max(IGNORE_M2, 0.5 * loss)
     return ((radar is not None and radar >= RADAR_DROP) or gfw >= IGNORE_M2
             or (green is not None and green >= big) or (dw is not None and dw >= big))
+
+
+def strong_witnesses(radar, green, gfw, loss, dw):
+    """The independent sources that clearly agree trees were lost (a Flag needs two)."""
+    big = max(IGNORE_M2, 0.5 * loss)
+    w = []
+    if radar is not None and radar >= STRONG_RADAR:
+        w.append(f"radar {radar:.1f} dB lower")
+    if green is not None and green >= big:
+        w.append(f"{round(green)} m² less green in the dry season")
+    if dw is not None and dw >= big:
+        w.append(f"Dynamic World sees {round(dw)} m² fewer trees")
+    if gfw >= IGNORE_M2:
+        w.append(f"Global Forest Watch {round(gfw)} m²")
+    return w
 
 
 def decide(r, last_year):
@@ -518,7 +536,13 @@ def decide(r, last_year):
     # Built-up growth that lasts (second-highest of the last three years), not one noisy year.
     lasting_built = sorted(built[y] for y in recent)[-2] if len(recent) >= 2 else 0
     new_built = lasting_built - _median(built[y] for y in early)
-    if new_built >= 500 and (r["bld_n"] or new_built >= 1500):
+    dwb = {y: v.get("dw_built") for y, v in yrs.items()}
+    dw_recent = sorted((dwb[y] or 0) for y in recent)[-2] if len(recent) >= 2 else 0
+    dw_before = _median(dwb.get(y) for y in (FIRST_YEAR + 1, FIRST_YEAR + 2, FIRST_YEAR + 3)) or 0
+    dw_growth = dw_recent - dw_before if any(v is not None for v in dwb.values()) else 0
+    # Bare dry soil often looks built-up to the model; new construction needs a building
+    # outline or Dynamic World's built-up area growing too.
+    if new_built >= 500 and (r["bld_n"] or dw_growth >= 1000):
         found.append(("review", f"built-up area grew by about {round(new_built)} m² since {FIRST_YEAR} "
                                 f"(seen in at least two of the last three years)"))
 
@@ -526,24 +550,35 @@ def decide(r, last_year):
     before = [y for y in trees if y < drop_year] if drop_year else early
     after = [y for y in trees if y >= drop_year] if drop_year else recent
     radar, green, dwd = witnesses(yrs, before, after)
-    sure_loss = confirmed(radar, green, gfw, loss, dwd)
-    proof = "; ".join(p for p in (f"radar {radar:.1f} dB lower" if radar is not None and radar >= RADAR_DROP else "",
-                                  f"{round(green)} m² less green in the dry season" if green is not None and green >= IGNORE_M2 else "",
-                                  f"Dynamic World sees {round(dwd)} m² fewer trees" if dwd is not None and dwd >= IGNORE_M2 else "",
-                                  f"Global Forest Watch {round(gfw)} m²" if gfw >= IGNORE_M2 else "") if p)
-    if loss >= FLAG_M2 or (loss >= IGNORE_M2 and share >= FLAG_SHARE):
+    wit = strong_witnesses(radar, green, gfw, loss, dwd)
+    tall = r.get("meta_trees")
+    evidence = []
+    # A Flag needs: at least 1,000 m² of trees gone, two independent sources agreeing, and
+    # Meta's 1 m map showing those were tall trees (not shrubs). Less than that goes to a
+    # person, or is only a note when nothing outside the model agrees.
+    if loss >= IGNORE_M2:
         when = f" around {drop_year}" if drop_year else ""
+        tall_ok = tall is None or tall >= 0.5 * loss
         if inner_loss < IGNORE_M2 / 2:
-            found.append(("review" if loss >= 2 * FLAG_M2 and sure_loss else "ok",
+            found.append(("review" if loss >= 2 * FLAG_M2 and len(wit) >= 2 else "ok",
                           f"tree cover fell by {round(loss)} m²{when}, only along the edge"))
-        elif sure_loss:
+        elif loss >= FLAG_M2 and len(wit) >= 2 and tall_ok:
+            evidence = wit + ([f"Meta 1 m map: {round(tall)} m² of tall trees in 2019"] if tall else [])
             found.append(("flag", f"tree cover fell from {round(base)} m² to {round(now)} m² ({share:.0%}){when} "
-                                  f"and has not come back ({proof})"))
+                                  f"and has not come back ({'; '.join(wit)})"))
+        elif loss >= FLAG_M2 and len(wit) >= 2:
+            found.append(("review", f"vegetation fell by about {round(loss)} m²{when}, but Meta's 1 m map shows only "
+                                    f"{round(tall)} m² of trees taller than 3 m in 2019: shrubs or young plants?"))
+        elif wit and (loss >= FLAG_M2 or share >= FLAG_SHARE):
+            found.append(("review", f"tree cover may have fallen by about {round(loss)} m²{when}; only one source "
+                                    f"agrees ({wit[0]})"))
+        elif loss >= FLAG_M2 and tall is not None and tall >= 0.5 * loss:
+            # Meta's map saw these tall trees around 2019 and they are not there now: a person looks.
+            found.append(("review", f"Meta's 1 m map shows {round(tall)} m² of tall trees around 2019, and the model sees "
+                                    f"about {round(loss)} m² less tree cover now{when}; radar and Dynamic World don't confirm"))
         else:
-            found.append(("review", f"the model sees tree cover fall from {round(base)} m² to {round(now)} m²{when}, "
-                                    f"but radar and dry-season greenness don't confirm it"))
-    elif loss >= IGNORE_M2:
-        found.append(("review" if sure_loss else "ok", f"small lasting tree loss: {round(loss)} m²"))
+            found.append(("ok", f"the model alone sees about {round(loss)} m² less tree cover{when}; "
+                                f"nothing else (radar, Dynamic World, dry-season greenness) confirms it"))
 
     # A clearing in the latest year: compared with the three years before it.
     prev = [y for y in (last_year - 3, last_year - 2, last_year - 1) if y in trees]
@@ -554,21 +589,20 @@ def decide(r, last_year):
         prev_inner = _median(inner[y] for y in prev)
         r_radar, r_green, r_dw = witnesses(yrs, prev, [last_year])
         steady = min(trees[y] for y in prev) >= 0.6 * max(trees[y] for y in prev)
-        # A clearing this year has to show outside the model too: the dry-season green area
-        # gone, or a clear radar drop (1.5 dB; smaller changes happen with crops and rain).
-        recent_proof = ((r_green is not None and r_green >= max(IGNORE_M2, 0.5 * recent_drop))
-                        or (r_dw is not None and r_dw >= max(IGNORE_M2, 0.5 * recent_drop))
-                        or (r_radar is not None and r_radar >= 1.5))
+        r_wit = strong_witnesses(r_radar, r_green, 0, recent_drop, r_dw)
+        r_tall_ok = tall is None or tall >= 0.5 * recent_drop
         if prev_inner - inner[last_year] < IGNORE_M2 / 2:
             found.append(("ok", f"tree cover fell by {round(recent_drop)} m² in {last_year}, only along the edge"))
-        elif recent_proof:
+        elif recent_drop >= FLAG_M2 and len(r_wit) >= 2 and r_tall_ok:
+            evidence = r_wit + ([f"Meta 1 m map: {round(tall)} m² of tall trees in 2019"] if tall else [])
             found.append(("flag", f"trees cleared recently: about {round(recent_drop)} m² gone in {last_year} compared "
-                                  f"with {prev[0]}–{prev[-1]}"
-                                  + (f"; radar {r_radar:.1f} dB lower" if r_radar is not None and r_radar >= RADAR_DROP else "")
-                                  + (f"; {round(r_green)} m² less green in the dry season" if r_green is not None and r_green >= IGNORE_M2 else "")))
-        elif steady:
-            found.append(("review", f"tree cover seems to have dropped by about {round(recent_drop)} m² in {last_year}, "
-                                    f"not confirmed by radar or dry-season greenness yet"))
+                                  f"with {prev[0]}–{prev[-1]} ({'; '.join(r_wit)})"))
+        elif len(r_wit) >= 2:
+            found.append(("review", f"vegetation fell by about {round(recent_drop)} m² in {last_year}, but Meta's 1 m map "
+                                    f"shows few trees taller than 3 m: shrubs or young plants?"))
+        elif r_wit and steady:
+            found.append(("review", f"tree cover may have dropped by about {round(recent_drop)} m² in {last_year}; only one "
+                                    f"source agrees ({r_wit[0]})"))
         else:
             found.append(("ok", f"the model's tree area moves a lot from year to year here (crops or young plants); "
                                 f"its {last_year} drop is not confirmed by radar or dry-season greenness"))
@@ -614,7 +648,11 @@ def decide(r, last_year):
         verdict, found = "A person checks", [("review", f"nothing found, but confidence only {conf:.0%}")]
     sources = {"model_trees": model_trees, "dw_trees": dwt,
                "dry_green": {y: v.get("dry_green") for y, v in yrs.items()}, "meta_trees": r.get("meta_trees")}
-    return {**sources, "verdict": verdict, "reasons": found + notes, "confidence": conf, "trees": trees, "built": built,
+    if building_flag:
+        evidence = [f"Google building outline(s) inside the parcel ({round(r['bld_m2'])} m²)"] + evidence
+    elif verdict != "Flag":
+        evidence = []
+    return {**sources, "evidence": evidence, "verdict": verdict, "reasons": found + notes, "confidence": conf, "trees": trees, "built": built,
             "base": base, "now": now, "loss": loss, "drop_year": drop_year, "gfw": gfw, "covered": covered,
             "land": land, "land_now": land_now, "wet": wet, "vh": {y: v.get("vh") for y, v in yrs.items()}}
 
@@ -1058,7 +1096,8 @@ def check(path, outdir, title=None, progress=None):
             print(f"   {y}  {round(d['trees'][y]):8}  {round(d['built'][y]):8}{'  (to date)' if y == last_year else ''}")
         print(f"   LAND TYPE NOW ({d['land_now']['year']} so far): {land_text(d['land_now'])}")
         print(f"   last full year ({d['land']['year']}): {land_text(d['land'])}")
-        print(f"   VERDICT: {d['verdict']}  (confidence {d['confidence']:.0%})")
+        print(f"   VERDICT: {d['verdict']}  ({len(d['evidence'])} sources agree)" if d.get("evidence") else
+              f"   VERDICT: {d['verdict']}  (model certainty {d['confidence']:.0%})")
         for _, why in d["reasons"]:
             print("    -", why)
     json.dump(results, open(os.path.join(outdir, "results.json"), "w"), indent=1, default=str)
@@ -1159,7 +1198,7 @@ def report(results, outdir, last_year, title=None):
 <section class="card">
   <header><h2>{html.escape(d['name'])}</h2><span class="badge {colour[d['verdict']]}">{d['verdict']}</span></header>
   <p class="meta">{round(d['area'])} m² ({d['area'] / 4046.86:.2f} acres) · {html.escape(d['src'])} ·
-     {maps_link} ·     confidence {d['confidence']:.0%}</p>
+     {maps_link} ·     {(str(len(d['evidence'])) + " independent sources agree") if d.get('evidence') else ("model certainty " + format(d['confidence'], '.0%'))}</p>
   <p class="land"><b>Land type now ({d['land_now']['year']} so far):</b> {html.escape(land_text(d['land_now']))}<br>
      <span class="meta">Last full year ({d['land']['year']}): {html.escape(land_text(d['land']))}</span></p>
   <ul class="reasons">{reasons}</ul>
