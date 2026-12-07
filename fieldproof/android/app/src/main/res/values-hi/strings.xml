@@ -679,4 +679,12 @@
     <string name="nav_need_permission">सटीक स्थान की अनुमति दें ताकि ऐप आपकी जगह और खेत की दूरी दिखा सके।</string>
     <string name="nav_allow_location">स्थान की अनुमति दें</string>
     <string name="nav_finding_help">कुछ सेकंड खुले आसमान में खड़े रहें। अंदर पहला GPS मिलने में एक मिनट लग सकता है।</string>
+    <string name="success_onboarding">ऑनबोर्डिंग जमा हो गई</string>
+    <string name="success_payment">भुगतान अनुरोध भेजा गया</string>
+    <string name="success_plantation">पौधारोपण जमा हो गया</string>
+    <string name="success_farmer_id">किसान आईडी %1$s</string>
+    <string name="success_sending">भेजा जा रहा है…</string>
+    <string name="success_sent">भेज दिया</string>
+    <string name="success_offline">फ़ोन में सेव · इंटरनेट मिलते ही भेजेगा</string>
+    <string name="back_to_farmer">किसान पर वापस</string>
 </resources>

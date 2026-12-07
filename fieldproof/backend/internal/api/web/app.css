@@ -409,3 +409,6 @@ td.n { color: var(--text3); }
 .card > .ff:first-child { border-top: 0; border-bottom: 1px solid var(--line2); }
 /* Location alone in its card, above the tabs */
 #locf .fr, #filters > .fr:only-child { padding-bottom: 12px; }
+.ff .testhid { color: var(--amber-text); font-weight: 600; }
+.ff .testhid .linkbtn { color: var(--amber-d); font-weight: 700; }
+.p-agent { background: #F1ECFF; color: #5B3FD6; }

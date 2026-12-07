@@ -54,7 +54,11 @@ func (s *Server) handleKYCQueue(w http.ResponseWriter, r *http.Request) {
 	if limit < 1 || limit > 50 {
 		limit = 10
 	}
-	s.db.Exec(ctx, `INSERT INTO kyc_agent(id, seen_at) VALUES (1, now()) ON CONFLICT (id) DO UPDATE SET seen_at=now()`)
+	scope := "test"
+	if all {
+		scope = "all"
+	}
+	s.db.Exec(ctx, `INSERT INTO kyc_agent(id, seen_at, scope) VALUES (1, now(), $1) ON CONFLICT (id) DO UPDATE SET seen_at=now(), scope=$1`, scope)
 	rows, err := s.db.Query(ctx, `
 		SELECT f.id, f.code, f.full_name, v.name, v.block, v.district, coalesce(v.state, ''), f.is_test, `+aadhaarFilesSQL+`
 		FROM farmers f JOIN villages v ON v.id=f.village_id JOIN farmer_doc_status ds ON ds.farmer_id=f.id

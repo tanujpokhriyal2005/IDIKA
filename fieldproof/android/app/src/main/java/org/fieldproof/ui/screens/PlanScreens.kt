@@ -499,7 +499,7 @@ fun PaymentScreen(nav: Navigator, farmerId: String) {
                     tried = true
                     scope.launch {
                         repo.submitPayment(f.id, PaymentLocal(t, fr, paid, if (method == 1) "bank" else "upi", cleanReference(reference), paidOn.toString()))
-                        nav.replace(Screen.Plan(f.id))
+                        nav.replace(Screen.Success(f.id, "payment"))
                     }
                 },
             )

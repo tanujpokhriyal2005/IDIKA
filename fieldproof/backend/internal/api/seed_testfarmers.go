@@ -36,7 +36,11 @@ type testSeed struct {
 		Mobile        string `json:"mobile"`
 		District      string `json:"district"`
 		OtherDistrict bool   `json:"otherDistrict"`
-		Photos        []struct {
+		// Place: a typed place (like the app's "Type the place"), e.g. the address on the card.
+		Place *struct {
+			State, District, Block, Village string
+		} `json:"place"`
+		Photos []struct {
 			File string `json:"file"`
 			Kind string `json:"kind"`
 		} `json:"photos"`
@@ -85,16 +89,28 @@ func SeedTestFarmers(ctx context.Context, db *pgxpool.Pool, uploadDir, dir strin
 		}
 		// A village in the district on the Aadhaar, or (to test a changed address) in another one.
 		var vid int
-		cmp := "="
-		if f.OtherDistrict {
-			cmp = "<>"
-		}
-		err := db.QueryRow(ctx, `SELECT id FROM villages WHERE lower(district) `+cmp+` lower($1) ORDER BY id LIMIT 1`, f.District).Scan(&vid)
-		if errors.Is(err, pgx.ErrNoRows) {
-			err = db.QueryRow(ctx, `SELECT id FROM villages ORDER BY id LIMIT 1`).Scan(&vid)
-		}
-		if err != nil {
-			return added, err
+		var err error
+		if pl := f.Place; pl != nil {
+			v, msg, verr := testVillage(ctx, db, pl.State, pl.District, pl.Block, pl.Village)
+			if msg != "" {
+				return added, fmt.Errorf("manifest: farmer %q place: %s", f.ID, msg)
+			}
+			if verr != nil {
+				return added, verr
+			}
+			vid = v.ID
+		} else {
+			cmp := "="
+			if f.OtherDistrict {
+				cmp = "<>"
+			}
+			err = db.QueryRow(ctx, `SELECT id FROM villages WHERE lower(district) `+cmp+` lower($1) ORDER BY id LIMIT 1`, f.District).Scan(&vid)
+			if errors.Is(err, pgx.ErrNoRows) {
+				err = db.QueryRow(ctx, `SELECT id FROM villages ORDER BY id LIMIT 1`).Scan(&vid)
+			}
+			if err != nil {
+				return added, err
+			}
 		}
 		tx, err := db.Begin(ctx)
 		if err != nil {

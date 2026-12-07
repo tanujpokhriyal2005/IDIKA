@@ -29,6 +29,7 @@ function stageFromDetail(f) {
 }
 const KYC_PILL = { approved: ['approved', 'Approved'], rejected: ['rejected', 'Rejected'], unsure: ['new', 'Not sure'] };
 function kycPill(x) {
+  if (x.kycChecking) return html`<span class="pill p-agent" title="The KYC agent is reading the Aadhaar QR code">Agent checking…</span>`;
   const k = KYC_PILL[x.kyc];
   if (!k) return html`<span class="muted">Not checked</span>`;
   return html`<span class="pill p-${k[0]}" title="Decision by the KYC agent">${k[1]}</span>`;
@@ -88,6 +89,9 @@ export async function downloadFile(url, fallbackName) {
 export default async function farmersPage({ el, app, query, navigate }) {
   const me = app.me;
   let f = readFilters(query);
+  const SHOW_TEST = 'fp.showTest';
+  const remember = (on) => { try { localStorage.setItem(SHOW_TEST, on ? '1' : '0'); } catch { /* private mode */ } };
+  try { if (!query.has('test') && localStorage.getItem(SHOW_TEST) === '1') f.test = 'include'; } catch { /* private mode */ }
   let seq = 0;
   let opts = null;
   let optsKey = null;
@@ -160,6 +164,7 @@ export default async function farmersPage({ el, app, query, navigate }) {
         <span id="count"><b>…</b> farmers match</span>
         ${detailTags()}
         <label class="testtog" title="Test farmers are never counted in reports or payments"><input type="checkbox" id="testtog" ${f.test ? 'checked' : ''}>Show test farmers</label>
+        ${!f.test && counts?.testHidden ? html`<span class="testhid">${fmtInt(counts.testHidden)} test farmer${counts.testHidden === 1 ? '' : 's'} hidden · <button class="linkbtn" data-showtest>Show</button></span>` : ''}
         <span class="right">
           <label class="muted" for="sort">Sort</label>
           <select id="sort" data-f="sort"><option value="">Newest first</option><option value="oldest" ${f.sort === 'oldest' ? 'selected' : ''}>Oldest first</option><option value="name" ${f.sort === 'name' ? 'selected' : ''}>Name A–Z</option></select>
@@ -176,6 +181,9 @@ export default async function farmersPage({ el, app, query, navigate }) {
       if (data.total > 0 && f.page > 1) {
         return html`<div class="empty"><b>This page is empty</b><button class="btn" data-page="1">Go to the first page</button></div>`;
       }
+      if (!f.test && counts?.testHidden) {
+        return html`<div class="empty"><b>Only test farmers match</b>${fmtInt(counts.testHidden)} test farmer${counts.testHidden === 1 ? ' is' : 's are'} hidden here. <button class="linkbtn" data-showtest>Show test farmers</button></div>`;
+      }
       return filtered
         ? html`<div class="empty"><b>No farmers match these filters</b>Try removing one of them. <button class="linkbtn" id="clear2">Clear all filters</button></div>`
         : f.stage === 'payment' ? html`<div class="empty"><b>No farmers in payment yet</b>A farmer appears here once all four onboarding documents are approved.</div>`
@@ -189,7 +197,7 @@ export default async function farmersPage({ el, app, query, navigate }) {
     const updated = (x) => html`<span class="muted">${fmtDate(x.updatedAt || x.submittedAt)}</span>`;
     // Each tab shows the columns for its own stage.
     const COLS = {
-      '': [['Onboarding', (x) => onboardingPill(x.docs)], ['Payment', (x) => payPill(x.payment, payExtra(x))], ['Plantation', plant], ['Updated', updated]],
+      '': [['Onboarding', (x) => html`${onboardingPill(x.docs)}${x.kycChecking ? html` ${kycPill(x)}` : ''}`], ['Payment', (x) => payPill(x.payment, payExtra(x))], ['Plantation', plant], ['Updated', updated]],
       onboarding: [['Area', (x) => `${x.acres.toFixed(2)} ac`], ['KYC agent', kycPill], ['Documents', (x) => onboardingPill(x.docs)], ['Submitted', (x) => html`<span class="muted">${fmtDate(x.submittedAt)}</span>`]],
       payment: [['Saplings', (x) => fmtInt(x.saplings)], ['Amount', (x) => (x.amountDue ? rupees(x.amountDue) : '—')], ['Payment', (x) => payPill(x.payment, payExtra(x))], ['Requested', (x) => html`<span class="muted">${x.payAt ? fmtDate(x.payAt) : '—'}</span>`]],
       plantation: [['Saplings', (x) => (x.plantation === 'short' ? `${fmtInt(x.counted)} of ${fmtInt(x.saplings)}` : fmtInt(x.saplings))], ['Plantation', plant], ['Updated', updated]],
@@ -235,7 +243,7 @@ export default async function farmersPage({ el, app, query, navigate }) {
   async function load() {
     const my = ++seq;
     drawTabs();
-    loadCounts();
+    const countsReady = loadCounts();
     const key = JSON.stringify([f.state, f.district, f.block, f.ngo, f.test]);
     const optsReq = key === optsKey && opts ? Promise.resolve(opts) : api('/v1/dash/options' + qs({ state: f.state, district: f.district, block: f.block, ngo: f.ngo, test: f.test }));
     const listReq = api('/v1/dash/farmers' + qs({ ...listParams(), page: f.page || 1, size: PAGE_SIZE }));
@@ -247,6 +255,7 @@ export default async function farmersPage({ el, app, query, navigate }) {
       render($('#locf', el), locPanel());
       render($('#filters', el), filterPanel());
       render($('#list', el), table(data));
+      if (!data.items.length) countsReady.then(() => { if (my === seq) render($('#list', el), table(data)); });
       $('#count', el).innerHTML = `<b>${fmtInt(data.total)}</b> farmer${data.total === 1 ? '' : 's'} match`;
     } catch (e) {
       if (my !== seq) return;
@@ -266,7 +275,7 @@ export default async function farmersPage({ el, app, query, navigate }) {
   }
 
   el.addEventListener('change', (e) => {
-    if (e.target.id === 'testtog') { set('test', e.target.checked ? 'include' : ''); return; }
+    if (e.target.id === 'testtog') { remember(e.target.checked); set('test', e.target.checked ? 'include' : ''); return; }
     const k = e.target.dataset.f;
     if (k) set(k, e.target.value);
   });
@@ -279,6 +288,7 @@ export default async function farmersPage({ el, app, query, navigate }) {
       load();
       return;
     }
+    if (t.closest('[data-showtest]')) { remember(true); set('test', 'include'); return; }
     const c = t.closest('[data-clear]');
     if (c) { set(c.dataset.clear, ''); return; }
     const tb = t.closest('[data-stage]');

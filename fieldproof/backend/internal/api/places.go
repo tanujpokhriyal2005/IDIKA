@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // GPS -> district / block (taluka) / village, answered entirely from our own
@@ -266,37 +267,45 @@ func (s *Server) handleTestVillage(w http.ResponseWriter, r *http.Request) {
 	if !readJSON(w, r, &in) {
 		return
 	}
-	clean := func(x string) string { return strings.Join(strings.Fields(x), " ") }
-	state, district, block, village := canonicalState(clean(in.State)), trimAdmin(clean(in.District)), trimAdmin(clean(in.Block)), clean(in.Village)
-	if !validState(state) {
-		writeErr(w, 400, "bad_state", "Choose the state.")
+	v, msg, err := testVillage(r.Context(), s.db, in.State, in.District, in.Block, in.Village)
+	if msg != "" {
+		writeErr(w, 400, "bad_place", msg)
 		return
 	}
-	for _, x := range []string{district, block, village} {
-		if n := len([]rune(x)); n < 2 || n > 80 {
-			writeErr(w, 400, "bad_place", "Type the district, block and village.")
-			return
-		}
-	}
-	ctx := r.Context()
-	norm := `regexp_replace(lower(%s), '[^a-z0-9]|h', '', 'g')`
-	var known string
-	if s.db.QueryRow(ctx, `SELECT district FROM villages WHERE `+fmt.Sprintf(norm, "district")+` = `+fmt.Sprintf(norm, "$1")+` LIMIT 1`, district).Scan(&known) == nil {
-		district = known
-	}
-	if s.db.QueryRow(ctx, `SELECT block FROM villages WHERE district=$1 AND `+fmt.Sprintf(norm, "block")+` = `+fmt.Sprintf(norm, "$2")+` LIMIT 1`, district, block).Scan(&known) == nil {
-		block = known
-	}
-	if s.db.QueryRow(ctx, `SELECT name FROM villages WHERE district=$1 AND block=$2 AND `+fmt.Sprintf(norm, "name")+` = `+fmt.Sprintf(norm, "$3")+` LIMIT 1`, district, block, village).Scan(&known) == nil {
-		village = known
-	}
-	var v Village
-	err := s.db.QueryRow(ctx, `INSERT INTO villages(district, block, name, source, state) VALUES ($1,$2,$3,'test',$4)
-		ON CONFLICT (district, block, name) DO UPDATE SET state = COALESCE(villages.state, EXCLUDED.state)
-		RETURNING id, name, block, district`, district, block, village, state).Scan(&v.ID, &v.Name, &v.Block, &v.District)
 	if err != nil {
 		writeErr(w, 500, "db", err.Error())
 		return
 	}
 	writeJSON(w, 200, v)
+}
+
+// testVillage finds a typed place, using the spelling already in the database
+// when it is the same place, or saves it with source 'test'. msg is a problem
+// with what was typed.
+func testVillage(ctx context.Context, db *pgxpool.Pool, state, district, block, village string) (v Village, msg string, err error) {
+	clean := func(x string) string { return strings.Join(strings.Fields(x), " ") }
+	state, district, block, village = canonicalState(clean(state)), trimAdmin(clean(district)), trimAdmin(clean(block)), clean(village)
+	if !validState(state) {
+		return v, "Choose the state.", nil
+	}
+	for _, x := range []string{district, block, village} {
+		if n := len([]rune(x)); n < 2 || n > 80 {
+			return v, "Type the district, block and village.", nil
+		}
+	}
+	norm := `regexp_replace(lower(%s), '[^a-z0-9]|h', '', 'g')`
+	var known string
+	if db.QueryRow(ctx, `SELECT district FROM villages WHERE `+fmt.Sprintf(norm, "district")+` = `+fmt.Sprintf(norm, "$1")+` LIMIT 1`, district).Scan(&known) == nil {
+		district = known
+	}
+	if db.QueryRow(ctx, `SELECT block FROM villages WHERE district=$1 AND `+fmt.Sprintf(norm, "block")+` = `+fmt.Sprintf(norm, "$2")+` LIMIT 1`, district, block).Scan(&known) == nil {
+		block = known
+	}
+	if db.QueryRow(ctx, `SELECT name FROM villages WHERE district=$1 AND block=$2 AND `+fmt.Sprintf(norm, "name")+` = `+fmt.Sprintf(norm, "$3")+` LIMIT 1`, district, block, village).Scan(&known) == nil {
+		village = known
+	}
+	err = db.QueryRow(ctx, `INSERT INTO villages(district, block, name, source, state) VALUES ($1,$2,$3,'test',$4)
+		ON CONFLICT (district, block, name) DO UPDATE SET state = COALESCE(villages.state, EXCLUDED.state)
+		RETURNING id, name, block, district`, district, block, village, state).Scan(&v.ID, &v.Name, &v.Block, &v.District)
+	return v, "", err
 }

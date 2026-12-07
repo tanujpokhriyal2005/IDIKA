@@ -26,6 +26,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -251,13 +252,12 @@ fun FarmDetailsScreen(nav: Navigator, farmerId: String) {
         )
     }
 
-    if (done) AlertDialog(
-        onDismissRequest = {},
-        title = { Text(stringResource(R.string.submitted_title), style = FpType.Headline) },
-        text = { Text(stringResource(R.string.submitted_body, f.shortName), style = FpType.Secondary) },
-        confirmButton = { TextButton(onClick = { nav.reset(Screen.Home) }) { Text(stringResource(R.string.back_to_home), color = Fp.Green) } },
-        containerColor = Color.White,
-    )
+    LaunchedEffect(done) {
+        if (done) {
+            nav.reset(Screen.Home)
+            nav.push(Screen.Success(farmerId, "onboarding"))
+        }
+    }
 }
 
 private fun toggleCrop(m: Map<String, List<String>>, year: String, k: String): Map<String, List<String>> {

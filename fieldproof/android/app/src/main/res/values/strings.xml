@@ -705,4 +705,12 @@
     <string name="test_gallery_busy">Preparing the photo…</string>
     <string name="test_gallery_failed">Couldn\'t open this image. Choose a JPG or PNG photo.</string>
     <string name="test_place_failed">Couldn\'t save the place. Check the internet and try again.</string>
+    <string name="success_onboarding">Onboarding submitted</string>
+    <string name="success_payment">Payment request sent</string>
+    <string name="success_plantation">Plantation submitted</string>
+    <string name="success_farmer_id">Farmer ID %1$s</string>
+    <string name="success_sending">Sending…</string>
+    <string name="success_sent">Sent</string>
+    <string name="success_offline">Saved on phone · sends when online</string>
+    <string name="back_to_farmer">Back to farmer</string>
 </resources>

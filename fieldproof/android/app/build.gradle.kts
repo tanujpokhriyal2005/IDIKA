@@ -14,8 +14,8 @@ android {
         applicationId = "org.fieldproof"
         minSdk = 26
         targetSdk = 37
-        versionCode = 11
-        versionName = "1.7.2"
+        versionCode = 12
+        versionName = "1.8.0"
 
         // Server the app talks to (AWS, Sydney). For USB testing against the laptop, set
         // http://127.0.0.1:8080 in the hidden server dialog (long-press the logo).

@@ -419,7 +419,7 @@ fun BoundaryReviewScreen(nav: Navigator, farmerId: String, landId: String?, purp
                 repo.savePlantWalk(farmerId, purpose, c, check, landNote = note)
                 walk.close()
                 nav.reset(Screen.Home)
-                nav.push(Screen.Plan(farmerId))
+                nav.push(if (purpose == "post_plant") Screen.Success(farmerId, "plantation") else Screen.Plan(farmerId))
                 return@launch
             }
             repo.saveBoundary(farmerId, landId, c, check)

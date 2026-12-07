@@ -332,6 +332,13 @@ const (
 	condFullyApprove = condOnbApproved + ` AND ` + condPayApproved + ` AND ` + condPlantDone
 )
 
+// condKYCChecking: the KYC agent will check this Aadhaar soon. It is new, no
+// agent has decided on it, and a running agent (seen in the last 5 minutes)
+// checks this farmer (scope 'all', or a test farmer).
+const condKYCChecking = `(ds.aadhaar = 'new'
+	AND NOT EXISTS (SELECT 1 FROM farmer_docs kd WHERE kd.farmer_id = f.id AND kd.doc = 'aadhaar' AND kd.agent <> '')
+	AND EXISTS (SELECT 1 FROM kyc_agent ka WHERE ka.seen_at > now() - interval '5 minutes' AND (ka.scope = 'all' OR f.is_test)))`
+
 // stageShowCond: Approved / Needs review inside a stage tab, or Fully approved /
 // Not completed on All farmers. Needs review is everything in the stage not yet approved.
 func stageShowCond(stage, show string) string {

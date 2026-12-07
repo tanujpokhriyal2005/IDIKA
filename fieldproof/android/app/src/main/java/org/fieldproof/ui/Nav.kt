@@ -63,6 +63,7 @@ import org.fieldproof.ui.screens.LoginScreen
 import org.fieldproof.ui.screens.OtpScreen
 import org.fieldproof.ui.screens.RegisteredScreen
 import org.fieldproof.ui.screens.SyncScreen
+import org.fieldproof.ui.screens.SuccessScreen
 import org.fieldproof.ui.theme.Fp
 import org.fieldproof.ui.theme.FpType
 
@@ -92,6 +93,8 @@ sealed interface Screen {
     data class FarmerRecord(val farmerId: String) : Screen
     data class FindFarm(val farmerId: String, val landId: String?) : Screen
     data class LandChange(val farmerId: String) : Screen
+    // stage: onboarding | payment | plantation — the animated "submitted" screen
+    data class Success(val farmerId: String, val stage: String) : Screen
 }
 
 class Navigator(start: Screen) {
@@ -159,6 +162,7 @@ fun FieldproofRoot() {
                     is Screen.FarmerRecord -> FarmerRecordScreen(nav, screen.farmerId)
                     is Screen.FindFarm -> FindFarmScreen(nav, screen.farmerId, screen.landId)
                     is Screen.LandChange -> LandChangeScreen(nav, screen.farmerId)
+                    is Screen.Success -> SuccessScreen(nav, screen.farmerId, screen.stage)
                 }
             }
         }

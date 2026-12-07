@@ -184,6 +184,12 @@ func TestTestFarmersAndKYCAgent(t *testing.T) {
 		t.Fatalf("queue %+v", q.Jobs)
 	}
 	job := q.Jobs[0]
+	// The agent has checked in: the dashboard says it is checking this Aadhaar.
+	var checking DashFarmerDetail
+	admin.do("GET", "/v1/dash/farmers/"+fid, nil, &checking)
+	if row := admin.farmers("test=only"); !checking.KYCChecking || len(row.Items) == 0 || !row.Items[0].KYCChecking {
+		t.Fatalf("agent checking not shown: detail %v", checking.KYCChecking)
+	}
 	if s := agentDo(t, agent.URL, "GET", "/v1/agent/files/"+job.FileIDs[0], nil, nil); s != 200 {
 		t.Fatalf("agent file %d", s)
 	}
@@ -207,7 +213,7 @@ func TestTestFarmersAndKYCAgent(t *testing.T) {
 	}
 	var d DashFarmerDetail
 	admin.do("GET", "/v1/dash/farmers/"+fid, nil, &d)
-	if a := d.Docs["aadhaar"]; a.Status != "new" || a.Agent != "kyc" || a.AgentNote != "Probable match (92%)" || d.KYC == nil || d.KYC.Last4 != "4821" || !d.IsTest {
+	if a := d.Docs["aadhaar"]; a.Status != "new" || a.Agent != "kyc" || a.AgentNote != "Probable match (92%)" || d.KYC == nil || d.KYC.Last4 != "4821" || !d.IsTest || d.KYCChecking {
 		t.Fatalf("after unsure: %+v %+v", a, d.KYC)
 	}
 	if h := d.History[len(d.History)-1]; h.Event != "checked" || h.By != "KYC agent" {

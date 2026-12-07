@@ -679,4 +679,12 @@
     <string name="nav_need_permission">अचूक स्थानाची परवानगी द्या म्हणजे ॲप तुमचे ठिकाण आणि शेताचे अंतर दाखवू शकेल.</string>
     <string name="nav_allow_location">स्थानाची परवानगी द्या</string>
     <string name="nav_finding_help">काही सेकंद मोकळ्या आकाशाखाली उभे रहा. आत पहिला GPS मिळायला एक मिनिट लागू शकतो.</string>
+    <string name="success_onboarding">ऑनबोर्डिंग जमा झाले</string>
+    <string name="success_payment">पेमेंट विनंती पाठवली</string>
+    <string name="success_plantation">वृक्षारोपण जमा झाले</string>
+    <string name="success_farmer_id">शेतकरी आयडी %1$s</string>
+    <string name="success_sending">पाठवत आहे…</string>
+    <string name="success_sent">पाठवले</string>
+    <string name="success_offline">फोनमध्ये सेव्ह · इंटरनेट मिळताच पाठवेल</string>
+    <string name="back_to_farmer">शेतकऱ्याकडे परत</string>
 </resources>

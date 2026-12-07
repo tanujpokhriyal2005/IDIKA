@@ -237,19 +237,23 @@ def name_match(app: str, card: str):
     return "different", score
 
 
+def _same_place(a: str, b: str, drop=()) -> bool:
+    words = lambda s: " ".join(w for w in norm(s).split() if w not in drop)  # noqa: E731
+    x, y = words(a), words(b)
+    if not x or not y:
+        return False
+    return x == y or x in y or y in x or difflib.SequenceMatcher(None, x, y).ratio() >= 0.85
+
+
 def place_match(job: dict, card: Card) -> bool:
-    """The app's district (or village / block) shows on the Aadhaar address."""
-    app = [norm(job.get(k, "")) for k in ("district", "block", "village")]
-    on_card = [norm(x) for x in (card.district, card.sub_district, card.vtc, card.po)]
-    for x in app:
-        if not x:
-            continue
-        for y in on_card:
-            if not y:
-                continue
-            if x == y or x in y or y in x or difflib.SequenceMatcher(None, x, y).ratio() >= 0.85:
-                return True
-    return False
+    """The Aadhaar address is in the app's district and state. Village and block
+    are not compared (people move within a district, and spellings vary). When
+    the card or the app has no state, the district alone decides."""
+    if not _same_place(job.get("district", ""), card.district, drop={"DISTRICT", "DIST"}):
+        return False
+    if job.get("state") and card.state:
+        return _same_place(job["state"], card.state, drop={"STATE", "OF", "NCT", "UT"})
+    return True
 
 
 @dataclass
@@ -274,15 +278,16 @@ def decide(job: dict, card: Card) -> Decision:
     if card.source == "old_qr":
         bits = {"same": "name matches", "close": f"name is close ({pct})", "different": "name differs"}[kind]
         return Decision("unsure", f"Old QR code (not signed by UIDAI): {bits}"
-                        + ("" if where else "; address is in another district") + " · a person checks", score=score, card=card)
+                        + ("" if where else "; address is in another district or state") + " · a person checks", score=score, card=card)
     if not card.signature_ok:
         return Decision("unsure", "The QR code's UIDAI signature did not check out · a person checks", score=score, card=card)
     signed = "read from the UIDAI-signed QR"
     if kind == "same" and where:
-        return Decision("approved", f"Name and district match · {signed}", score=score, card=card)
+        return Decision("approved", f"Name, district and state match · {signed}", score=score, card=card)
     if kind == "same":
-        return Decision("unsure", f"Name matches, but the Aadhaar address is in {card.district or 'another place'}, "
-                        f"not {job.get('district') or 'the app district'} · a person checks", score=score, card=card)
+        on_card = ", ".join(x for x in (card.district, card.state) if x) or "another place"
+        in_app = ", ".join(x for x in (job.get("district"), job.get("state")) if x) or "the app's district"
+        return Decision("unsure", f"Name matches, but the Aadhaar address is in {on_card}, not {in_app} · a person checks", score=score, card=card)
     if kind == "close":
         return Decision("unsure", f"Probable match ({pct}): the spelling differs a little · a person checks", score=score, card=card)
     return Decision("rejected", f"Name on the Aadhaar is different ({pct} alike) · {signed}", message=REJECT_MESSAGE, score=score, card=card)

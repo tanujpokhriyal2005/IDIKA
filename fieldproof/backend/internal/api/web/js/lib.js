@@ -353,6 +353,13 @@ export function initDropdowns() {
     }
     if (dd && !e.target.closest('.dd-pop')) ddClose(false);
   }, true);
+  // The chip is a <label> around its <select>: the click after mousedown makes
+  // the browser open its own list too (Chrome and Edge), under ours. Cancel it.
+  document.addEventListener('click', (e) => {
+    if (e.target.closest('.dd-pop')) return;
+    const sel = e.target.closest('select') || e.target.closest('.chip')?.querySelector('select');
+    if (ddUsable(sel)) e.preventDefault();
+  }, true);
   document.addEventListener('keydown', (e) => {
     if (dd) { if (e.target === dd.sel || dd.pop.contains(e.target)) ddKeys(e); return; }
     const sel = e.target;

@@ -339,7 +339,19 @@ func (s *Server) handleDashCounts(w http.ResponseWriter, r *http.Request) {
 		Total    int `json:"total"`
 		Approved int `json:"approved"`
 	}
+	// Test farmers left out of this view, so the page can say they're hidden.
+	testHidden := 0
+	if f.Test == "" {
+		tf := f
+		tf.Test = "only"
+		tq := farmerWhere(dashUserFrom(r), tf)
+		if err := s.db.QueryRow(r.Context(), `SELECT count(*) `+farmerFrom+` WHERE `+tq.where(), tq.args...).Scan(&testHidden); err != nil {
+			writeErr(w, 500, "db", err.Error())
+			return
+		}
+	}
 	writeJSON(w, 200, map[string]any{"farmers": all, "waiting": waiting, "payments": pay, "short": short, "plantations": plant, "landChanges": land,
+		"testHidden": testHidden,
 		"stages": map[string]stage{"all": {all, fully}, "onboarding": {all, onbOK}, "payment": {payAll, payOK}, "plantation": {plantAll, plantOK}}})
 }
 

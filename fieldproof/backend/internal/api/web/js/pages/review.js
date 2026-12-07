@@ -126,6 +126,7 @@ export default async function reviewPage(ctx) {
     return html`<div class="card doc" id="doc-aadhaar"><div>
       <h3>Aadhaar card ${pill(f.docs.aadhaar.status)}</h3>
       <div class="shots">${shot(fr, 'Front')}${shot(bk, 'Back')}</div>
+      ${f.kycChecking ? html`<div class="lastdec ai"><div class="ai-tag"><i></i>KYC AGENT IS CHECKING THIS AADHAAR</div>It reads the QR code and compares it with the app. Its decision shows here in about a minute; reload to see it. You can still decide yourself.</div>` : ''}
       <div class="facts">${kycFacts}<div><span>Name matches</span>${f.aadhaarNameMatch ? 'Yes, ticked by surveyor' : 'Not ticked'}</div>
         <div><span>KYC consent</span>${f.aadhaarConsent ? 'Given' : 'Not given'}</div>
         <div><span>Front stamped</span>${stamp(fr)}</div><div><span>Back stamped</span>${stamp(bk)}</div></div>

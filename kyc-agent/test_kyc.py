@@ -29,3 +29,15 @@ def test_decide():
     assert kyc.decide(job, kyc.Card(source="secure_qr", name="K Murugan", district="Salem")).result == "unsure"  # not signed
     assert kyc.decide(job, kyc.Card(source="old_qr", name="K Murugan", district="Salem")).result == "unsure"
     assert kyc.decide(job, kyc.Card()).result == "unsure"
+
+
+def test_place_is_district_and_state():
+    card = kyc.Card(source="secure_qr", signature_ok=True, name="K Murugan", district="Salem District", state="Tamil Nadu", vtc="Omalur")
+    job = {"name": "Murugan K", "district": "Salem", "state": "Tamil Nadu", "block": "Other", "village": "Elsewhere"}
+    assert kyc.decide(job, card).result == "approved"  # village and block don't matter
+    assert kyc.decide({**job, "state": "Karnataka"}, card).result == "unsure"  # same district name, other state
+    # A matching village no longer makes up for another district.
+    assert kyc.decide({**job, "district": "Erode", "village": "Omalur", "block": "Omalur"}, card).result == "unsure"
+    assert kyc.decide({**job, "state": ""}, card).result == "approved"  # no state in the app: district decides
+    assert kyc.decide(job, kyc.Card(source="secure_qr", signature_ok=True, name="K Murugan", district="Salem")).result == "approved"
+    assert kyc.decide({**job, "state": "NCT of Delhi", "district": "Salem"}, kyc.Card(source="secure_qr", signature_ok=True, name="K Murugan", district="Salem", state="Delhi")).result == "approved"

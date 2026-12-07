@@ -63,6 +63,7 @@ type DashFarmerRow struct {
 	AmountDue   int               `json:"amountDue"`
 	AmountPaid  int               `json:"amountPaid"`
 	KYC         string            `json:"kyc"` // the KYC agent's result: approved | rejected | unsure, "" if not checked
+	KYCChecking bool              `json:"kycChecking"` // the agent will check it shortly
 	PayAt       *time.Time        `json:"payAt"`
 	SubmittedAt *time.Time        `json:"submittedAt"`
 	UpdatedAt   *time.Time        `json:"updatedAt"`
@@ -88,7 +89,7 @@ func (s *Server) handleDashFarmers(w http.ResponseWriter, r *http.Request) {
 			(SELECT coalesce(sum(register_acres),0)::float8 FROM lands l WHERE l.farmer_id=f.id),
 			ds.aadhaar, ds.land_record, ds.water_source, ds.boundary, ps.payment, ps.plantation,
 			coalesce(p.timber_count + p.fruit_count, 0), coalesce(pl.timber_counted + pl.fruit_counted, 0), coalesce(p.amount_due, 0), coalesce(p.amount_paid, 0),
-			coalesce(k.result, ''), p.submitted_at,
+			coalesce(k.result, ''), `+condKYCChecking+`, p.submitted_at,
 			f.submitted_at, greatest(f.submitted_at, p.submitted_at, p.reviewed_at, pl.updated_at)
 		`+farmerFrom+`
 		LEFT JOIN payments p ON p.farmer_id = f.id
@@ -103,7 +104,7 @@ func (s *Server) handleDashFarmers(w http.ResponseWriter, r *http.Request) {
 		var x DashFarmerRow
 		var a, l, wa, b string
 		err := row.Scan(&x.ID, &x.Code, &x.IsTest, &x.FullName, &x.Village, &x.Block, &x.District, &x.State, &x.Surveyor, &x.NGO, &x.Acres, &a, &l, &wa, &b, &x.Payment, &x.Plantation,
-			&x.Saplings, &x.Counted, &x.AmountDue, &x.AmountPaid, &x.KYC, &x.PayAt, &x.SubmittedAt, &x.UpdatedAt)
+			&x.Saplings, &x.Counted, &x.AmountDue, &x.AmountPaid, &x.KYC, &x.KYCChecking, &x.PayAt, &x.SubmittedAt, &x.UpdatedAt)
 		x.Docs = map[string]string{"aadhaar": a, "land_record": l, "water_source": wa, "boundary": b}
 		if x.Saplings == 0 {
 			x.Saplings, _, _ = SaplingsFor(x.Acres, 40)
@@ -162,6 +163,7 @@ type DashFarmerDetail struct {
 	Docs       map[string]DocState `json:"docs"`
 	History    []DocEvent          `json:"history"`
 	KYC        *KYCFacts           `json:"kyc"`
+	KYCChecking bool               `json:"kycChecking"` // the KYC agent will check the Aadhaar shortly
 	Boundaries []DashBoundary      `json:"boundaries"`
 	Plan       *PlanState          `json:"plan"`
 }
@@ -251,6 +253,9 @@ func (s *Server) dashFarmerDetail(ctx context.Context, id string) (*DashFarmerDe
 	if err == nil {
 		d.KYC = &k
 	} else if !errors.Is(err, pgx.ErrNoRows) {
+		return nil, err
+	}
+	if err := s.db.QueryRow(ctx, `SELECT `+condKYCChecking+` FROM farmers f JOIN farmer_doc_status ds ON ds.farmer_id=f.id WHERE f.id=$1`, id).Scan(&d.KYCChecking); err != nil {
 		return nil, err
 	}
 
