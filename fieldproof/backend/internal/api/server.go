@@ -80,6 +80,7 @@ func (s *Server) routes() {
 	m.HandleFunc("POST /v1/farmer-numbers", s.auth(s.handleReserveNumbers))
 	m.HandleFunc("GET /v1/places/locate", s.auth(s.handleLocate))
 	m.HandleFunc("GET /v1/places/villages", s.auth(s.handlePlaceVillages))
+	m.HandleFunc("POST /v1/places/test-village", s.auth(s.handleTestVillage))
 
 	m.HandleFunc("GET /v1/farmers", s.auth(s.handleListFarmers))
 	m.HandleFunc("GET /v1/farmers/{id}", s.auth(s.handleGetFarmer))
@@ -170,6 +171,8 @@ type Surveyor struct {
 	Block    string   `json:"block"`
 	Language string   `json:"language"`
 	Blocks   []string `json:"blocks"`
+	// TestAccount: may register test farmers (marked TEST, never counted).
+	TestAccount bool `json:"testAccount"`
 }
 
 func surveyorFrom(r *http.Request) *Surveyor { return r.Context().Value(surveyorKey).(*Surveyor) }
@@ -183,11 +186,11 @@ func (s *Server) auth(h http.HandlerFunc) http.HandlerFunc {
 		}
 		var sv Surveyor
 		err := s.db.QueryRow(r.Context(), `
-			SELECT s.id, s.phone, s.name, s.district, s.home_block, s.language
+			SELECT s.id, s.phone, s.name, s.district, s.home_block, s.language, s.test_account
 			FROM sessions x JOIN surveyors s ON s.id = x.surveyor_id
 			WHERE x.token_hash = $1 AND x.expires_at > now()
 			AND NOT EXISTS (SELECT 1 FROM users u WHERE u.surveyor_id = s.id AND NOT u.active)`, sha(tok)).
-			Scan(&sv.ID, &sv.Phone, &sv.Name, &sv.District, &sv.Block, &sv.Language)
+			Scan(&sv.ID, &sv.Phone, &sv.Name, &sv.District, &sv.Block, &sv.Language, &sv.TestAccount)
 		if errors.Is(err, pgx.ErrNoRows) {
 			writeErr(w, 401, "unauthorized", "Please log in again.")
 			return

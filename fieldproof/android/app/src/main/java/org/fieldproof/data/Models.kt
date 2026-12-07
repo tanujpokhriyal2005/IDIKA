@@ -18,6 +18,8 @@ data class Surveyor(
     val block: String,
     val language: String = "en",
     val blocks: List<String> = emptyList(),
+    /** May add test farmers: marked TEST, never counted in reports or payments. */
+    val testAccount: Boolean = false,
 ) {
     val firstName: String get() = name.trim().split(Regex("\\s+")).first()
 }
@@ -118,6 +120,10 @@ data class Farmer(
     val treeInterest: Boolean? = null,
     val aadhaarNameMatch: Boolean = false,
     val aadhaarConsent: Boolean = false,
+    /** Test farmer (test accounts only): may skip the land record, water photo and boundary. */
+    val isTest: Boolean = false,
+    // The place was typed on a test account (not from GPS): only a test farmer may keep it.
+    val typedPlace: Boolean = false,
     val lands: List<Land> = listOf(Land()),
     val photos: List<Photo> = emptyList(),
     val boundaries: List<Boundary> = emptyList(),

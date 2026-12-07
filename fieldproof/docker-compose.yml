@@ -36,6 +36,16 @@ services:
       - ./backend/internal/api/web:/web:ro
     restart: unless-stopped
 
+  # KYC agent (../kyc-agent): checks test farmers' Aadhaar QR codes through the API's agent port.
+  kyc:
+    build: ../kyc-agent
+    depends_on: [api]
+    environment:
+      API_URL: http://api:8081
+      KYC_SCOPE: test
+      KYC_IDLE_SECONDS: "5"
+    restart: unless-stopped
+
 volumes:
   pgdata:
   uploads:

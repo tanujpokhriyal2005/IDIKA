@@ -681,4 +681,23 @@
     <string name="nav_need_permission">Allow precise location so the app can show where you are and how far the farm is.</string>
     <string name="nav_allow_location">Allow location</string>
     <string name="nav_finding_help">Stand in the open sky for a few seconds. Indoors the first GPS fix can take a minute.</string>
+
+    <!-- Test farmers (test surveyor accounts only) -->
+    <string name="test_section">For testing</string>
+    <string name="test_farmer">Test farmer</string>
+    <string name="test_farmer_help">Marked TEST on the dashboard. Never counted in reports or payments. The Aadhaar and consent are still needed.</string>
+    <string name="test_farmer_tag">TEST FARMER</string>
+    <string name="test_sample_boundary">Use a sample boundary</string>
+    <string name="test_upload_kml">Upload a KML file</string>
+    <string name="test_skip_boundary">Skip boundary</string>
+    <string name="test_only_note">Shown only for test farmers. Real farmers must walk the boundary.</string>
+    <string name="test_kml_bad">No field shape found in this file. Choose a KML with a polygon.</string>
+    <string name="test_need_location">Turn on location first: the sample is drawn where you are.</string>
+    <string name="test_skip_land_record">Test farmer: the land record copy may be skipped.</string>
+    <string name="test_skip_water">Test farmer: the water source photo may be skipped.</string>
+    <string name="test_change_place">Type the place (test farmer)</string>
+    <string name="test_place_title">Place of the test farmer</string>
+    <string name="test_place_help">Type the place as on the farmer\'s Aadhaar, so it can be from any district. Only for test farmers.</string>
+    <string name="test_state">State</string>
+    <string name="test_place_failed">Couldn\'t save the place. Check the internet and try again.</string>
 </resources>

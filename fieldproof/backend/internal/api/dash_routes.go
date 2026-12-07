@@ -45,6 +45,7 @@ func (s *Server) dashRoutes() {
 
 	m.HandleFunc("GET /v1/dash/ngos", s.dash(s.handleDashNGOs))
 	m.HandleFunc("GET /v1/dash/surveyors", s.dash(s.handleDashSurveyors))
+	m.HandleFunc("POST /v1/dash/surveyors/{id}/test-account", s.dash(s.handleDashSurveyorTest))
 	m.HandleFunc("GET /v1/dash/state-leads", s.dash(s.handleDashStateLeads))
 	m.HandleFunc("GET /v1/dash/username", s.dash(s.handleDashUsernameCheck))
 	m.HandleFunc("POST /v1/dash/users", s.dash(s.handleDashIssue))

@@ -62,6 +62,16 @@ func main() {
 	if err := os.MkdirAll(cfg.UploadDir, 0o755); err != nil {
 		log.Fatal(err)
 	}
+	// One-off: "api seed-test-farmers <folder>" loads test farmers for the KYC
+	// agent from a folder copied to the server (see SeedTestFarmers), then exits.
+	if len(os.Args) == 3 && os.Args[1] == "seed-test-farmers" {
+		n, err := api.SeedTestFarmers(ctx, db, cfg.UploadDir, os.Args[2])
+		if err != nil {
+			log.Fatalf("seed test farmers: %v (added %d)", err, n)
+		}
+		log.Printf("test farmers added: %d", n)
+		return
+	}
 	if env("SEED_DEMO", "true") == "true" {
 		if err := api.Seed(ctx, db); err != nil {
 			log.Fatalf("seed: %v", err)
@@ -82,16 +92,31 @@ func main() {
 			log.Fatalf("seed land change: %v", err)
 		}
 	}
+	app := api.New(db, cfg)
 	srv := &http.Server{
 		Addr:              ":" + env("PORT", "8080"),
-		Handler:           api.New(db, cfg),
+		Handler:           app,
 		ReadHeaderTimeout: 10 * time.Second,
 	}
+	// The agents' routes, on a port that stays inside the server: Caddy only
+	// forwards the public port.
+	agentSrv := &http.Server{
+		Addr:              ":" + env("AGENT_PORT", "8081"),
+		Handler:           app.AgentHandler(),
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+	go func() {
+		log.Printf("agent routes listening on %s", agentSrv.Addr)
+		if err := agentSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			log.Printf("agent routes: %v", err)
+		}
+	}()
 	go func() {
 		<-ctx.Done()
 		sctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		srv.Shutdown(sctx)
+		agentSrv.Shutdown(sctx)
 	}()
 	log.Printf("fieldproof api listening on %s (dev mode %v)", srv.Addr, cfg.DevMode)
 	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {

@@ -50,6 +50,7 @@ val json = Json {
     val aadhaarConsent: Boolean,
     val lands: List<LandOut>,
     val createdAt: String?,
+    val isTest: Boolean = false,
 )
 
 @Serializable data class RemoteVillage(val id: Int = 0, val name: String = "", val block: String = "", val district: String = "")
@@ -70,6 +71,7 @@ val json = Json {
     val treeInterest: Boolean = true,
     val aadhaarNameMatch: Boolean = false,
     val aadhaarConsent: Boolean = false,
+    val isTest: Boolean = false,
     val status: String = "registered",
     val lands: List<LandOut> = emptyList(),
     val boundaries: List<RemoteBoundary>? = null,
@@ -159,6 +161,7 @@ class Api(private val baseUrl: () -> String, private val token: () -> String?) {
     suspend fun placeVillages(district: String, block: String): List<Village> =
         get("/v1/places/villages?district=${enc(district)}&block=${enc(block)}")
     private fun enc(s: String) = java.net.URLEncoder.encode(s, "UTF-8")
+    suspend fun testVillage(p: TestPlaceIn): Village = send("POST", "/v1/places/test-village", p)
     suspend fun reserveNumbers(n: Int): Numbers = send("POST", "/v1/farmer-numbers", NumbersIn(n))
     suspend fun farmers(): List<FarmerSummary> = get("/v1/farmers")
     suspend fun farmer(id: String): RemoteFarmer = get("/v1/farmers/$id")
@@ -201,3 +204,7 @@ class Api(private val baseUrl: () -> String, private val token: () -> String?) {
         fun isOffline(e: Throwable) = e is IOException
     }
 }
+
+/** A place typed on a test account, for a test farmer from anywhere in India. */
+@Serializable
+data class TestPlaceIn(val state: String, val district: String, val block: String, val village: String)

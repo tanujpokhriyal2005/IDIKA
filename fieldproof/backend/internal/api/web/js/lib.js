@@ -92,7 +92,9 @@ export const DOCS = [
   { key: 'water_source', param: 'water', label: 'Water source photo', short: 'Water source' },
   { key: 'boundary', param: 'boundary', label: 'Farm boundary (KML)', short: 'Boundary' },
 ];
-export const STATUS_LABEL = { new: 'New', approved: 'Approved', rejected: 'Rejected', pending: 'Pending', missing: 'Not uploaded' };
+export const STATUS_LABEL = { new: 'New', approved: 'Approved', rejected: 'Rejected', pending: 'Pending', missing: 'Not uploaded', skipped: 'Skipped (test)' };
+// A test farmer: marked everywhere, never counted.
+export const testBadge = (x) => (x?.isTest ? html`<span class="tbadge" title="Test farmer: never counted in reports or payments">TEST</span>` : '');
 export const pill = (status) => html`<span class="pill p-${status}">${STATUS_LABEL[status] || status}</span>`;
 // Payment and plantation steps, as named on the farmer list and the farmer page.
 export const PAY_LABEL = { locked: 'Not open yet', none: 'Not paid', waiting: 'To approve', approved: 'Approved', rejected: 'Rejected', pending: 'Pending' };

@@ -38,6 +38,11 @@ func (s *Server) handleDashOptions(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "bad_filter", "ngo must be an id")
 		return
 	}
+	// Test farmers' places are offered only when the list shows test farmers.
+	notTest := " AND NOT f.is_test"
+	if t := v.Get("test"); t == "include" || t == "only" {
+		notTest = ""
+	}
 	ctx := r.Context()
 	out := map[string]any{}
 
@@ -63,7 +68,7 @@ func (s *Server) handleDashOptions(w http.ResponseWriter, r *http.Request) {
 	// districts and blocks: where in-scope surveyors work or have onboarded farmers
 	places := `SELECT b.district, b.block FROM surveyor_blocks b JOIN surveyors sv ON sv.id=b.surveyor_id WHERE ` + sq.where() + `
 		UNION SELECT vv.district, vv.block FROM farmers f JOIN surveyors sv ON sv.id=f.surveyor_id JOIN villages vv ON vv.id=f.village_id
-		WHERE f.status='submitted' AND ` + sq.where()
+		WHERE f.status='submitted'` + notTest + ` AND ` + sq.where()
 	rows, err := s.db.Query(ctx, `SELECT DISTINCT district FROM (`+places+`) p ORDER BY district`, sq.args...)
 	if err != nil {
 		writeErr(w, 500, "db", err.Error())
@@ -84,7 +89,7 @@ func (s *Server) handleDashOptions(w http.ResponseWriter, r *http.Request) {
 		out["blocks"] = blocks
 		if block != "" {
 			vq := &qb{conds: append([]string{}, sq.conds...), args: append([]any{}, sq.args...)}
-			vq.and("f.status = 'submitted'")
+			vq.and("f.status = 'submitted'" + notTest)
 			vq.and("vv.district = ?", district)
 			vq.and("vv.block = ?", block)
 			rows, err := s.db.Query(ctx, `SELECT vv.id::text, vv.name, count(*) FROM farmers f JOIN surveyors sv ON sv.id=f.surveyor_id JOIN villages vv ON vv.id=f.village_id
@@ -310,15 +315,32 @@ func (s *Server) breakdown(r *http.Request, u *DashUser, state string) ([]Breakd
 }
 
 func (s *Server) handleDashCounts(w http.ResponseWriter, r *http.Request) {
-	q := farmerWhere(dashUserFrom(r), FarmerFilter{Docs: map[string]string{}})
-	var all, waiting, pay, short, plant, land int
+	// The Farmers page passes its location, people, search and test filters so the
+	// tab counts match the list; the stage and status filters are left out on purpose.
+	f, bad := parseFarmerFilter(r.URL.Query())
+	if bad != "" {
+		writeErr(w, 400, "bad_filter", bad)
+		return
+	}
+	f = FarmerFilter{State: f.State, District: f.District, Block: f.Block, VillageID: f.VillageID, NgoID: f.NgoID, SurveyorID: f.SurveyorID,
+		Test: f.Test, Q: f.Q, Docs: map[string]string{}}
+	q := farmerWhere(dashUserFrom(r), f)
+	var all, waiting, pay, short, plant, land, onbOK, payAll, payOK, plantAll, plantOK, fully int
 	if err := s.db.QueryRow(r.Context(), `SELECT count(*), count(*) FILTER (WHERE `+condWaiting+`), count(*) FILTER (WHERE ps.payment='waiting'),
-			count(*) FILTER (WHERE ps.plantation='short'), count(*) FILTER (WHERE ps.plantation='to_review'), count(*) FILTER (WHERE ps.plantation='land_review') `+farmerFrom+` WHERE `+q.where(), q.args...).
-		Scan(&all, &waiting, &pay, &short, &plant, &land); err != nil {
+			count(*) FILTER (WHERE ps.plantation='short'), count(*) FILTER (WHERE ps.plantation='to_review'), count(*) FILTER (WHERE ps.plantation='land_review'),
+			count(*) FILTER (WHERE `+condOnbApproved+`), count(*) FILTER (WHERE ps.payment <> 'locked'), count(*) FILTER (WHERE `+condPayApproved+`),
+			count(*) FILTER (WHERE ps.plantation <> 'locked'), count(*) FILTER (WHERE `+condPlantDone+`), count(*) FILTER (WHERE `+condFullyApprove+`)
+			`+farmerFrom+` WHERE `+q.where(), q.args...).
+		Scan(&all, &waiting, &pay, &short, &plant, &land, &onbOK, &payAll, &payOK, &plantAll, &plantOK, &fully); err != nil {
 		writeErr(w, 500, "db", err.Error())
 		return
 	}
-	writeJSON(w, 200, map[string]any{"farmers": all, "waiting": waiting, "payments": pay, "short": short, "plantations": plant, "landChanges": land})
+	type stage struct {
+		Total    int `json:"total"`
+		Approved int `json:"approved"`
+	}
+	writeJSON(w, 200, map[string]any{"farmers": all, "waiting": waiting, "payments": pay, "short": short, "plantations": plant, "landChanges": land,
+		"stages": map[string]stage{"all": {all, fully}, "onboarding": {all, onbOK}, "payment": {payAll, payOK}, "plantation": {plantAll, plantOK}}})
 }
 
 // ---------- insights ----------
@@ -522,7 +544,7 @@ func (s *Server) handleDashInsights(w http.ResponseWriter, r *http.Request) {
 	// Team table: NGOs for admins and state leads, surveyors for an NGO.
 	var team []map[string]any
 	if u.Role == "ngo" {
-		rows, err = s.db.Query(ctx, `SELECT sv.name, (SELECT count(*) FROM farmers f WHERE f.surveyor_id=sv.id AND f.status='submitted'), `+
+		rows, err = s.db.Query(ctx, `SELECT sv.name, (SELECT count(*) FROM farmers f WHERE f.surveyor_id=sv.id AND f.status='submitted' AND NOT f.is_test), `+
 			firstTimeRateSQL("sv.id = s0.id")+` FROM surveyors sv JOIN surveyors s0 ON s0.id=sv.id WHERE `+sq.where()+` ORDER BY 2 DESC, 1`, sq.args...)
 	} else {
 		nq := &qb{}
@@ -531,7 +553,7 @@ func (s *Server) handleDashInsights(w http.ResponseWriter, r *http.Request) {
 			nq.and("n.state = ?", state)
 		}
 		rows, err = s.db.Query(ctx, `SELECT n.full_name || '|' || coalesce(n.state,'') || '|' || (SELECT count(*) FROM surveyors sv WHERE sv.ngo_user_id=n.id),
-			(SELECT count(*) FROM farmers f JOIN surveyors sv ON sv.id=f.surveyor_id WHERE sv.ngo_user_id=n.id AND f.status='submitted'), `+
+			(SELECT count(*) FROM farmers f JOIN surveyors sv ON sv.id=f.surveyor_id WHERE sv.ngo_user_id=n.id AND f.status='submitted' AND NOT f.is_test), `+
 			firstTimeRateSQL("sv.ngo_user_id = n.id")+` FROM users n WHERE `+nq.where()+` ORDER BY 2 DESC, 1`, nq.args...)
 	}
 	if err != nil {
@@ -572,7 +594,7 @@ func (s *Server) handleDashFarmersCSV(w http.ResponseWriter, r *http.Request) {
 		SELECT f.code, f.full_name, f.mobile, v.name, v.block, v.district, coalesce(v.state, sv.state, ''), sv.name, coalesce(ngo.full_name,''),
 			(SELECT coalesce(sum(register_acres),0)::float8 FROM lands l WHERE l.farmer_id=f.id),
 			(SELECT coalesce(sum(area_m2),0) FROM boundaries b WHERE b.farmer_id=f.id AND b.status='active' AND b.purpose='onboarding'),
-			ds.aadhaar, ds.land_record, ds.water_source, ds.boundary, ps.payment, ps.plantation, f.submitted_at
+			ds.aadhaar, ds.land_record, ds.water_source, ds.boundary, ps.payment, ps.plantation, f.submitted_at, f.is_test
 		`+farmerFrom+` WHERE `+q.where()+` ORDER BY `+farmerOrder(f.Sort)+` LIMIT 50000`, q.args...)
 	if err != nil {
 		writeErr(w, 500, "db", err.Error())
@@ -584,20 +606,24 @@ func (s *Server) handleDashFarmersCSV(w http.ResponseWriter, r *http.Request) {
 	w.Write([]byte("\xEF\xBB\xBF")) // so Excel reads Marathi and Hindi names correctly
 	cw := csv.NewWriter(w)
 	cw.Write([]string{"Farmer ID", "Name", "Mobile", "Village", "Block", "District", "State", "Surveyor", "NGO",
-		"Registered acres", "Walked acres", "Aadhaar", "Land record", "Water source", "Boundary", "Payment", "Plantation", "Onboarded"})
+		"Registered acres", "Walked acres", "Aadhaar", "Land record", "Water source", "Boundary", "Payment", "Plantation", "Onboarded", "Test farmer"})
 	for rows.Next() {
 		var code, name, mobile, village, block, district, state, sv, ngo, a, l, wa, b, pay, plant string
 		var acres, area float64
 		var at *time.Time
-		if err := rows.Scan(&code, &name, &mobile, &village, &block, &district, &state, &sv, &ngo, &acres, &area, &a, &l, &wa, &b, &pay, &plant, &at); err != nil {
+		var isTest bool
+		if err := rows.Scan(&code, &name, &mobile, &village, &block, &district, &state, &sv, &ngo, &acres, &area, &a, &l, &wa, &b, &pay, &plant, &at, &isTest); err != nil {
 			return
 		}
-		on := ""
+		on, test := "", ""
+		if isTest {
+			test = "yes"
+		}
 		if at != nil {
 			on = at.Format("2006-01-02")
 		}
 		cw.Write([]string{code, csvSafe(name), mobile, csvSafe(village), csvSafe(block), csvSafe(district), state, csvSafe(sv), csvSafe(ngo),
-			fmt.Sprintf("%.2f", acres), fmt.Sprintf("%.3f", area/4046.8564224), a, l, wa, b, pay, plant, on})
+			fmt.Sprintf("%.2f", acres), fmt.Sprintf("%.3f", area/4046.8564224), a, l, wa, b, pay, plant, on, test})
 	}
 	cw.Flush()
 }

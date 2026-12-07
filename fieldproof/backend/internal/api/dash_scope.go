@@ -96,7 +96,7 @@ var docNames = map[string]string{
 	"aadhaar": "Aadhaar", "land_record": "Land record", "water_source": "Water source photo", "boundary": "Farm boundary",
 }
 
-var docStatuses = map[string]bool{"missing": true, "new": true, "approved": true, "rejected": true, "pending": true}
+var docStatuses = map[string]bool{"missing": true, "new": true, "approved": true, "rejected": true, "pending": true, "skipped": true}
 
 // FarmerFilter is what the Farmers page can filter on. Empty means any.
 type FarmerFilter struct {
@@ -107,6 +107,9 @@ type FarmerFilter struct {
 	Review                 string            // waiting | sent_back | approved
 	Payment                string            // locked | none | waiting | approved | sent_back
 	Plantation             string            // locked | in_progress | short | to_review | sent_back | done
+	Test                   string            // "" real farmers only | include | only
+	Stage                  string            // "" all farmers | onboarding | payment | plantation
+	Show                   string            // stage tab: approved | review; all farmers: approved | incomplete
 	Q                      string
 	Sort                   string
 	Page, Size             int
@@ -148,10 +151,33 @@ func parseFarmerFilter(v url.Values) (FarmerFilter, string) {
 	for p, doc := range docParam {
 		if s := v.Get(p); s != "" && s != "any" {
 			if !docStatuses[s] {
-				return f, fmt.Sprintf("%s must be one of missing, new, approved, rejected, pending", p)
+				return f, fmt.Sprintf("%s must be one of missing, new, approved, rejected, pending, skipped", p)
 			}
 			f.Docs[doc] = s
 		}
+	}
+	switch t := v.Get("test"); t {
+	case "", "no":
+	case "include", "only":
+		f.Test = t
+	default:
+		return f, "test must be no, include or only"
+	}
+	switch s := v.Get("stage"); s {
+	case "", "all":
+	case "onboarding", "payment", "plantation":
+		f.Stage = s
+	default:
+		return f, "stage must be onboarding, payment or plantation"
+	}
+	switch s := v.Get("show"); {
+	case s == "" || s == "any":
+	case f.Stage == "" && (s == "approved" || s == "incomplete"):
+		f.Show = s
+	case f.Stage != "" && (s == "approved" || s == "review"):
+		f.Show = s
+	default:
+		return f, "show must be approved or review in a stage, approved or incomplete for all farmers"
 	}
 	switch r := v.Get("review"); r {
 	case "", "waiting", "sent_back", "approved":
@@ -214,11 +240,19 @@ const farmerFrom = `
 	JOIN farmer_plan_status ps ON ps.farmer_id = f.id
 	LEFT JOIN users ngo ON ngo.id = sv.ngo_user_id`
 
-// farmerWhere: onboarding finished, in scope, and matching every filter.
+// farmerWhere: onboarding finished, in scope, and matching every filter. Test
+// farmers are left out unless the filter asks for them, so no count, report or
+// export ever includes them by accident.
 func farmerWhere(u *DashUser, f FarmerFilter) *qb {
 	q := &qb{}
 	q.and("f.status = 'submitted'")
 	scopeFarmers(u, q)
+	switch f.Test {
+	case "":
+		q.and("NOT f.is_test")
+	case "only":
+		q.and("f.is_test")
+	}
 	if f.State != "" {
 		q.and(farmerState+" = ?", f.State)
 	}
@@ -241,6 +275,16 @@ func farmerWhere(u *DashUser, f FarmerFilter) *qb {
 		if st, ok := f.Docs[d]; ok {
 			q.and("ds."+d+" = ?", st) // d comes from a fixed list
 		}
+	}
+	// Stage tabs: each lists the farmers that have reached that stage.
+	switch f.Stage {
+	case "payment":
+		q.and("ps.payment <> 'locked'")
+	case "plantation":
+		q.and("ps.plantation <> 'locked'")
+	}
+	if c := stageShowCond(f.Stage, f.Show); c != "" {
+		q.and(c)
 	}
 	switch f.Review {
 	case "waiting":
@@ -277,6 +321,28 @@ func farmerWhere(u *DashUser, f FarmerFilter) *qb {
 		}
 	}
 	return q
+}
+
+// Approved in each stage. A test farmer's skipped documents count as done for
+// onboarding (they still never reach payment: see farmer_plan_status).
+const (
+	condOnbApproved  = `(ds.aadhaar = 'approved' AND ds.land_record IN ('approved','skipped') AND ds.water_source IN ('approved','skipped') AND ds.boundary IN ('approved','skipped'))`
+	condPayApproved  = `ps.payment = 'approved'`
+	condPlantDone    = `ps.plantation = 'done'`
+	condFullyApprove = condOnbApproved + ` AND ` + condPayApproved + ` AND ` + condPlantDone
+)
+
+// stageShowCond: Approved / Needs review inside a stage tab, or Fully approved /
+// Not completed on All farmers. Needs review is everything in the stage not yet approved.
+func stageShowCond(stage, show string) string {
+	ok := map[string]string{"": condFullyApprove, "onboarding": condOnbApproved, "payment": condPayApproved, "plantation": condPlantDone}[stage]
+	switch show {
+	case "approved":
+		return ok
+	case "review", "incomplete":
+		return "NOT (" + ok + ")"
+	}
+	return ""
 }
 
 func farmerOrder(sort string) string {

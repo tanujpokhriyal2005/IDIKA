@@ -464,9 +464,9 @@ func TestSeedPlantation(t *testing.T) {
 			t.Fatalf("no demo farmer at %s (have %v)", want, seen)
 		}
 	}
-	var counts map[string]int
+	var counts map[string]any
 	admin.do("GET", "/v1/dash/counts", nil, &counts)
-	if counts["payments"] == 0 || counts["plantations"] == 0 {
+	if counts["payments"] == 0.0 || counts["plantations"] == 0.0 {
 		t.Fatalf("counts %v", counts)
 	}
 }

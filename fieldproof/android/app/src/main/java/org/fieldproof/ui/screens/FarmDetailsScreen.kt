@@ -132,7 +132,7 @@ fun FarmDetailsScreen(nav: Navigator, farmerId: String) {
     val needPhoto = d.waterSources.isNotEmpty() && d.waterSources != listOf("rain_only")
     val problems = buildList {
         if (d.waterSources.isEmpty()) add(R.string.err_water)
-        if (needPhoto && waterPhoto == null) add(R.string.err_water_photo)
+        if (needPhoto && waterPhoto == null && !f.isTest) add(R.string.err_water_photo)
         if (d.timberPercent > 0 && d.timberSpecies.isEmpty()) add(R.string.err_timber)
         if (d.timberPercent < 100 && d.fruitSpecies.isEmpty()) add(R.string.err_fruit)
         if (d.landUse.isEmpty()) add(R.string.err_land_use)
@@ -152,6 +152,7 @@ fun FarmDetailsScreen(nav: Navigator, farmerId: String) {
         },
     ) {
         StepHeader(stringResource(R.string.farmer_step, f.shortName, 5), stringResource(R.string.farm_details), 5)
+        TestFarmerTag(f)
 
         SectionLabel(stringResource(R.string.water_source))
         ChipGroup(labels(waterSources), d.waterSources, { k -> edit { it.copy(waterSources = toggle(it.waterSources, k)) } })
@@ -192,6 +193,8 @@ fun FarmDetailsScreen(nav: Navigator, farmerId: String) {
             }
             if (waterPhoto == null) Spacer(Modifier.weight(1f))
         }
+
+        if (f.isTest && needPhoto && waterPhoto == null) Helper(stringResource(R.string.test_skip_water), color = Fp.Amber)
 
         SectionLabel(stringResource(R.string.trees_wanted))
         FpCard {

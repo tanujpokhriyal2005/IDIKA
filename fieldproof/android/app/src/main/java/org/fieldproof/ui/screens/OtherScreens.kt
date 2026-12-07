@@ -220,7 +220,7 @@ fun FarmerProfileScreen(nav: Navigator, farmerId: String) {
             GrayButton(stringResource(if (f.boundaries.isEmpty()) R.string.walk_the_boundary else R.string.walk_again), onClick = {
                 nav.push(Screen.BoundaryIntro(f.id, f.lands.firstOrNull { l -> f.boundaryFor(l.id) == null }?.id ?: f.lands.firstOrNull()?.id))
             })
-            if (f.boundaries.isNotEmpty()) {
+            if (f.boundaries.isNotEmpty() || (f.isTest && f.status == "boundary_done")) {
                 Spacer(Modifier.height(10.dp))
                 FpButton(stringResource(R.string.farm_details), onClick = { nav.push(Screen.FarmDetails(f.id)) })
             }

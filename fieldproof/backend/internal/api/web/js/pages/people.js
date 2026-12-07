@@ -2,12 +2,13 @@ import { api, html, render, $, $$, fmtInt, ago, daysSince, phone, chip, icon, er
 
 // ---------- shared: Manage menu ----------
 
-function manageMenu(row, kind) {
+function manageMenu(row, kind, isAdmin) {
   if (!row.userId) return html`<a href="/dash/issue?mobile=${encodeURIComponent(row.phone || '')}&name=${encodeURIComponent(row.name)}" class="small">Give a login</a>`;
   const off = row.active === false || row.login === 'off';
   return html`<span class="menu"><button class="btn sm" data-menu="${row.userId}" aria-haspopup="true">Manage</button>
     <span class="pop" hidden data-pop="${row.userId}">
       ${kind !== 'surveyor' ? html`<button data-act="reset" data-id="${row.userId}" data-name="${row.name}">Reset password</button>` : ''}
+      ${kind === 'surveyor' && isAdmin ? html`<button data-act="${row.testAccount ? 'untest' : 'test'}" data-sid="${row.id}" data-name="${row.name}">${row.testAccount ? 'Make a normal account' : 'Make a test account'}</button>` : ''}
       <button data-act="${off ? 'on' : 'off'}" data-id="${row.userId}" data-name="${row.name}" class="${off ? '' : 'danger'}">${off ? 'Turn login back on' : 'Turn login off'}</button>
     </span></span>`;
 }
@@ -20,6 +21,18 @@ function wireManage(el, reload, kind) {
     const a = e.target.closest('[data-act]');
     if (!a) return;
     const { act, id, name } = a.dataset;
+    if (act === 'test' || act === 'untest') {
+      const on = act === 'test';
+      const text = on ? `${name}'s app will show a Test farmer switch. Test farmers are marked TEST, may skip the land record, water photo and boundary, and are never counted in reports or payments.`
+        : `${name}'s app will no longer offer the Test farmer switch. Test farmers already added stay test farmers.`;
+      if (!(await confirmBox({ title: on ? `Make ${name} a test account?` : `Make ${name} a normal account?`, text, ok: on ? 'Make test account' : 'Make normal account' }))) return;
+      try {
+        await api(`/v1/dash/surveyors/${a.dataset.sid}/test-account`, { method: 'POST', body: { testAccount: on } });
+        toast(on ? 'Test account. Sign out and in on the phone, or reopen the app.' : 'Normal account');
+        reload();
+      } catch (ex) { toast(ex.message, true); }
+      return;
+    }
     if (act === 'reset') {
       if (!(await confirmBox({ title: `Reset ${name}'s password?`, text: 'They will be signed out and need the new one-time password to sign in, then set their own.', ok: 'Reset password' }))) return;
       try {
@@ -133,13 +146,13 @@ export async function surveyorsPage({ el, app, query }) {
       render($('#list', el), data.items.length ? html`<div class="tw"><table>
         <tr><th>Surveyor</th>${me.role !== 'ngo' ? html`<th>NGO</th>` : ''}${me.role === 'admin' ? html`<th>State</th>` : ''}<th>District · blocks</th><th>Farmers</th><th>Sent back</th><th>Last synced</th><th>Login</th><th></th></tr>
         ${data.items.map((s) => html`<tr>
-          <td><b>${s.name}</b><div class="code">${s.username ? `${s.username} · ` : ''}${phone(s.phone)}</div></td>
+          <td><b>${s.name}</b>${s.testAccount ? html`<span class="tbadge" title="May add test farmers">TEST ACCOUNT</span>` : ''}<div class="code">${s.username ? `${s.username} · ` : ''}${phone(s.phone)}</div></td>
           ${me.role !== 'ngo' ? html`<td>${s.ngo || html`<span class="muted">No NGO yet</span>`}</td>` : ''}${me.role === 'admin' ? html`<td>${s.state || '—'}</td>` : ''}
           <td class="wrap">${s.district}${s.blocks.length ? ` · ${s.blocks.join(', ')}` : ''}</td>
           <td><a href="/dash/farmers?surveyor=${s.id}">${fmtInt(s.farmers)}</a></td>
           <td>${s.sentBack ? html`<a href="/dash/farmers?surveyor=${s.id}&review=sent_back"><span class="pill p-rejected">${s.sentBack} to fix</span></a>` : html`<span class="muted">—</span>`}</td>
           <td>${s.lastSeenAt ? html`<span style="${daysSince(s.lastSeenAt) > 7 ? 'color:var(--red)' : ''}">${ago(s.lastSeenAt)}</span>` : html`<span class="muted">never</span>`}</td>
-          <td>${loginCell(s)}</td><td>${manageMenu(s, 'surveyor')}</td></tr>`)}
+          <td>${loginCell(s)}</td><td>${manageMenu(s, 'surveyor', me.role === 'admin')}</td></tr>`)}
       </table></div>` : html`<div class="empty"><b>${any ? 'No surveyors match' : 'No surveyors yet'}</b>${any ? html`<button class="linkbtn" id="clear2">Clear all filters</button>` : html`<a href="/dash/issue">Issue a surveyor login</a>`}</div>`);
     } catch (e) {
       if (my === seq) render($('#list', el), errorBox(e));

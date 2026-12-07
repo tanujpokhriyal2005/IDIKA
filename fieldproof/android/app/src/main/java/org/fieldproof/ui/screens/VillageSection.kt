@@ -101,7 +101,7 @@ fun VillageSection(f: Farmer, showErrors: Boolean, edit: ((Farmer) -> Farmer) ->
                 val r = repo.locate(loc.latitude, loc.longitude)
                 blocks = r.blocks
                 villages = r.villages
-                edit { it.copy(district = r.district, block = r.block, villageId = r.village?.id, villageName = r.village?.name.orEmpty()) }
+                edit { it.copy(district = r.district, block = r.block, villageId = r.village?.id, villageName = r.village?.name.orEmpty(), typedPlace = false) }
                 note = String.format(filledMsg, loc.accuracy.toInt().coerceAtLeast(1)); noteIsError = false
             } catch (e: Exception) {
                 note = failedMsg; noteIsError = true
@@ -151,7 +151,7 @@ fun VillageSection(f: Farmer, showErrors: Boolean, edit: ((Farmer) -> Farmer) ->
                             blockOpen = false
                             if (b != f.block) {
                                 val district = f.district
-                                edit { it.copy(block = b, villageId = null, villageName = "") }
+                                edit { it.copy(block = b, villageId = null, villageName = "", typedPlace = false) }
                                 villages = emptyList()
                                 scope.launch { villages = repo.villagesFor(district, b) }
                             }
@@ -185,7 +185,7 @@ fun VillageSection(f: Farmer, showErrors: Boolean, edit: ((Farmer) -> Farmer) ->
                         text = { Text(v.name, style = FpType.Body.copy(fontWeight = if (v.id == f.villageId) FontWeight.SemiBold else FontWeight.Normal)) },
                         onClick = {
                             villageOpen = false
-                            edit { it.copy(villageId = v.id, villageName = v.name, block = v.block, district = v.district) }
+                            edit { it.copy(villageId = v.id, villageName = v.name, block = v.block, district = v.district, typedPlace = false) }
                         },
                     )
                 }
@@ -201,4 +201,5 @@ fun VillageSection(f: Farmer, showErrors: Boolean, edit: ((Farmer) -> Farmer) ->
         },
         color = if (err || noteIsError) Fp.Red else Fp.Text2,
     )
+    TestPlaceOption(f, edit)
 }

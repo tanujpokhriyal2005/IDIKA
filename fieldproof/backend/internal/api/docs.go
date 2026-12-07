@@ -39,7 +39,9 @@ func (s *Server) markReuploaded(ctx context.Context, farmerID, doc, surveyorID s
 	if doc == "" {
 		return
 	}
-	tag, err := s.db.Exec(ctx, `UPDATE farmer_docs SET status='new', updated_at=now() WHERE farmer_id=$1 AND doc=$2 AND status<>'new'`, farmerID, doc)
+	// An agent's decision belongs to the old upload: clear it so the agent checks the new one.
+	tag, err := s.db.Exec(ctx, `UPDATE farmer_docs SET status='new', agent='', agent_note='', agent_prev='', agent_prev_by='', updated_at=now()
+		WHERE farmer_id=$1 AND doc=$2 AND (status<>'new' OR agent<>'')`, farmerID, doc)
 	if err != nil {
 		log.Printf("markReuploaded %s %s: %v", farmerID, doc, err)
 		return
@@ -48,6 +50,9 @@ func (s *Server) markReuploaded(ctx context.Context, farmerID, doc, surveyorID s
 		s.db.Exec(ctx, `INSERT INTO doc_events(farmer_id, doc, event, surveyor_id) VALUES ($1,$2,'reuploaded',$3)`, farmerID, doc, surveyorID)
 	}
 	s.db.Exec(ctx, `UPDATE action_items SET status='done', done_at=now() WHERE farmer_id=$1 AND kind=$2 AND status='open'`, farmerID, "fix_"+doc)
+	if doc == "aadhaar" {
+		s.db.Exec(ctx, `DELETE FROM farmer_kyc WHERE farmer_id=$1`, farmerID) // read from the old photos
+	}
 }
 
 // fixHasNewEvidence: something for this document arrived after the task was (last) sent.
