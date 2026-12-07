@@ -393,6 +393,27 @@ func TestDashFilters(t *testing.T) {
 	if w := a.farmers("review=waiting").Total; int(ov.Tiles["waiting"].(float64)) != w || cnt.Waiting != w {
 		t.Fatalf("waiting: overview %v, badge %d, list %d", ov.Tiles["waiting"], cnt.Waiting, w)
 	}
+	// Stage tabs: every list matches its count, and Approved + Needs review = the tab.
+	var sc struct {
+		Stages map[string]struct{ Total, Approved int }
+	}
+	a.do("GET", "/v1/dash/counts", nil, &sc)
+	for key, st := range map[string]string{"all": "", "onboarding": "onboarding", "payment": "payment", "plantation": "plantation"} {
+		c, not := sc.Stages[key], "review"
+		if st == "" {
+			not = "incomplete"
+		}
+		all, ok, rest := a.farmers("stage="+st).Total, a.farmers("stage="+st+"&show=approved").Total, a.farmers("stage="+st+"&show="+not).Total
+		if all != c.Total || ok != c.Approved || ok+rest != all {
+			t.Fatalf("stage %s: counts %+v, list %d approved %d other %d", key, c, all, ok, rest)
+		}
+	}
+	if sc.Stages["payment"].Total > sc.Stages["onboarding"].Approved || sc.Stages["plantation"].Total > sc.Stages["payment"].Approved {
+		t.Fatalf("a later stage has more farmers than were approved before it: %+v", sc.Stages)
+	}
+	if s := a.do("GET", "/v1/dash/farmers?show=review", nil, nil); s != 400 {
+		t.Fatalf("show=review without a stage: %d", s)
+	}
 	for _, r := range []string{"30", "90", "365", "all"} {
 		if s := a.do("GET", "/v1/dash/insights?range="+r, nil, nil); s != 200 {
 			t.Fatalf("insights %s: %d", r, s)

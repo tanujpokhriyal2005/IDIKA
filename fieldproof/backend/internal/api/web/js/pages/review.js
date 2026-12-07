@@ -1,4 +1,4 @@
-import { api, html, raw, render, $, $$, pill, DOCS, STATUS_LABEL, icon, errorBox, fmtDateTime, fmtDate, acres, phone, lightbox, toast, esc, payPill, plantPill, rupees } from '../lib.js';
+import { api, html, raw, render, $, $$, pill, DOCS, STATUS_LABEL, icon, errorBox, fmtDateTime, fmtDate, acres, phone, lightbox, toast, esc, payPill, plantPill, rupees, testBadge } from '../lib.js';
 import { downloadFile, onboardingPill } from './farmers.js';
 import { paymentTab, plantationTab, plantLayers, saveBar as planSaveBar, MAX_MSG as PLAN_MAX } from './plan.js';
 import { refreshCounts } from '../app.js';
@@ -9,7 +9,28 @@ const DECISIONS = [
   { value: 'rejected', label: 'Reject' },
   { value: 'pending', label: 'Pending' },
 ];
-const EVENT_TEXT = { approved: 'approved', rejected: 'rejected', pending: 'marked Pending', reuploaded: 'sent a new' };
+const EVENT_TEXT = { approved: 'approved', rejected: 'rejected', pending: 'marked Pending', reuploaded: 'sent a new', checked: 'was not sure about' };
+const AGENT_NAME = { kyc: 'KYC agent' };
+// What an agent decided: "new" means it was not sure and left it for a person.
+const AGENT_RESULT = { approved: 'Approved', rejected: 'Rejected', pending: 'Pending', new: 'Not sure · a person decides', unsure: 'Not sure' };
+
+// The last decision on a document: an agent's (purple box) or a person's.
+function lastDecision(cur) {
+  if (cur.status === 'skipped') return html`<div class="lastdec">Skipped by the test surveyor. Test farmers may skip this document, so there is nothing to review.</div>`;
+  if (cur.agent && cur.updatedAt) {
+    return html`<div class="lastdec ai"><div class="ai-tag"><i></i>DECISION BY ${(AGENT_NAME[cur.agent] || 'agent').toUpperCase()}</div>
+      <b>${AGENT_RESULT[cur.status] || cur.status}</b> · ${fmtDateTime(cur.updatedAt)}
+      ${cur.agentNote ? html`<div class="why">${cur.agentNote}</div>` : ''}
+      ${cur.message ? html`<div class="was">Message to the surveyor: “${cur.message}”</div>` : ''}</div>`;
+  }
+  if (cur.updatedAt && ['approved', 'rejected', 'pending'].includes(cur.status)) {
+    const prev = cur.agentPrev ? (cur.agentPrev === cur.status ? html`<div class="was">Same as the ${AGENT_NAME[cur.agentPrevBy] || 'agent'}'s decision</div>`
+      : html`<div class="was">Changed from the ${AGENT_NAME[cur.agentPrevBy] || 'agent'}'s decision: <b>${AGENT_RESULT[cur.agentPrev] || cur.agentPrev}</b>${cur.agentNote ? ` (${cur.agentNote})` : ''}</div>`) : '';
+    return html`<div class="lastdec"><b>${STATUS_LABEL[cur.status]}</b> by ${cur.reviewer || 'a reviewer'} · ${fmtDateTime(cur.updatedAt)}${cur.message ? html`<br>“${cur.message}”` : ''}${prev}</div>`;
+  }
+  if (cur.status === 'new' && cur.updatedAt) return html`<div class="lastdec">The surveyor sent a new upload after it was sent back. Review it again.</div>`;
+  return '';
+}
 const DOC_NAME = Object.fromEntries(DOCS.map((d) => [d.key, d.label]));
 
 export default async function reviewPage(ctx) {
@@ -77,7 +98,7 @@ export default async function reviewPage(ctx) {
     const d = draft[key];
     const needMsg = d.decision === 'rejected' || d.decision === 'pending';
     const err = tried && needMsg && !d.message.trim();
-    const missing = cur.status === 'missing';
+    const missing = cur.status === 'missing' || cur.status === 'skipped';
     return html`<div>
       <div class="dec-lbl">Decision</div>
       <div class="decide" role="group" aria-label="Decision for ${DOC_NAME[key]}">
@@ -89,17 +110,23 @@ export default async function reviewPage(ctx) {
         <textarea id="m-${key}" data-msg="${key}" maxlength="${MAX_MSG}" placeholder="What is wrong and what should they do?">${d.message}</textarea>
         <div class="hint ${err ? 'bad' : ''}" data-hint="${key}">${err ? 'Write a message: the surveyor needs to know what to fix.' : `${d.message.length}/${MAX_MSG}`}</div>
       </div>` : ''}
-      ${cur.updatedAt && cur.status !== 'new' && cur.status !== 'missing' ? html`<div class="lastdec"><b>${STATUS_LABEL[cur.status]}</b> by ${cur.reviewer || 'a reviewer'} · ${fmtDateTime(cur.updatedAt)}${cur.message ? html`<br>“${cur.message}”` : ''}</div>` : ''}
-      ${cur.status === 'new' && cur.updatedAt ? html`<div class="lastdec">The surveyor sent a new upload after it was sent back. Review it again.</div>` : ''}
+      ${lastDecision(cur)}
     </div>`;
   }
 
   function aadhaarCard() {
     const fr = latest(['aadhaar_front']), bk = latest(['aadhaar_back']);
+    const k = f.kyc;
+    const QR = { secure_qr: k?.signatureOk ? 'UIDAI-signed, checked' : 'Signature did not check out', old_qr: 'Old QR code, not signed', none: 'Could not be read' };
+    const differs = (a, b) => a && b && a.trim().toLowerCase() !== b.trim().toLowerCase();
+    const kycFacts = k ? html`<div><span>Name in the app</span>${f.fullName}</div>
+        <div><span>Name on the Aadhaar</span>${k.name ? html`<b style="${differs(k.name, f.fullName) ? 'color:var(--amber-text)' : ''}">${k.name}</b>` : '—'}</div>
+        <div><span>Address on the Aadhaar</span>${[k.place, k.district, k.state].filter(Boolean).join(', ') || '—'}${k.district && differs(k.district, f.village.district) ? html` <span class="muted">(app: ${f.village.district})</span>` : ''}</div>
+        <div><span>Aadhaar QR code</span>${QR[k.source] || k.source}${k.last4 ? ` · XXXX XXXX ${k.last4}` : ''}</div>` : '';
     return html`<div class="card doc" id="doc-aadhaar"><div>
       <h3>Aadhaar card ${pill(f.docs.aadhaar.status)}</h3>
       <div class="shots">${shot(fr, 'Front')}${shot(bk, 'Back')}</div>
-      <div class="facts"><div><span>Name matches</span>${f.aadhaarNameMatch ? 'Yes, ticked by surveyor' : 'Not ticked'}</div>
+      <div class="facts">${kycFacts}<div><span>Name matches</span>${f.aadhaarNameMatch ? 'Yes, ticked by surveyor' : 'Not ticked'}</div>
         <div><span>KYC consent</span>${f.aadhaarConsent ? 'Given' : 'Not given'}</div>
         <div><span>Front stamped</span>${stamp(fr)}</div><div><span>Back stamped</span>${stamp(bk)}</div></div>
       ${olderList(older(['aadhaar_front', 'aadhaar_back'], [fr?.id, bk?.id]))}
@@ -173,7 +200,7 @@ export default async function reviewPage(ctx) {
     const ev = f.history || [];
     return html`<div class="card"><div class="ch"><h2>History</h2></div><div class="pad"><ul class="history">
       <li>${fmtDateTime(f.submittedAt || f.createdAt)} · <b>${f.surveyor.name}</b> finished onboarding${f.ngo.name ? ` (${f.ngo.name})` : ''}.</li>
-      ${ev.map((e) => html`<li>${fmtDateTime(e.at)} · <b>${e.by || 'Someone'}</b> ${EVENT_TEXT[e.event] || e.event} ${e.event === 'reuploaded' ? DOC_NAME[e.doc]?.toLowerCase() : DOC_NAME[e.doc]}${e.message ? html`: “${e.message}”` : ''}</li>`)}
+      ${ev.map((e) => html`<li>${fmtDateTime(e.at)} · <b>${e.by || 'Someone'}</b> ${e.event === 'checked' ? 'checked' : EVENT_TEXT[e.event] || e.event} ${e.event === 'reuploaded' ? DOC_NAME[e.doc]?.toLowerCase() : DOC_NAME[e.doc]}${e.message ? html`: “${e.message}”` : ''}</li>`)}
     </ul></div></div>`;
   }
 
@@ -203,7 +230,7 @@ export default async function reviewPage(ctx) {
     render(el, html`
       <a class="crumb" href="${backUrl()}">${icon.back}Farmers</a>
       <div class="head">
-        <div><h1>${f.fullName} <span class="muted" style="font-size:20px;font-weight:600">${f.code}</span></h1>
+        <div><h1>${f.fullName} <span class="muted" style="font-size:20px;font-weight:600">${f.code}</span>${testBadge(f)}</h1>
           <div class="sub">${v.name}, ${v.block}, ${v.district}${f.state ? `, ${f.state}` : ''} · onboarded ${fmtDate(f.submittedAt)} by <b style="color:var(--text)">${f.surveyor.name}</b>${f.ngo.name ? ` (${f.ngo.name})` : ''} · mobile ${phone(f.mobile)}${mapsLink(f)}</div></div>
         ${fd && tab === 'onboarding' ? html`<div class="card pad small" style="max-width:420px"><b>Farm details:</b> ${(fd.waterSources || []).map(cap).join(', ')}${fd.timberSpecies?.length ? ` · ${[...fd.timberSpecies, ...(fd.fruitSpecies || [])].map(cap).join(', ')}` : ''} · ${fd.timberPercent}/${fd.fruitPercent} timber/fruit</div>` : ''}
       </div>

@@ -146,8 +146,8 @@ func (s *Server) handleOTPVerify(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) loadSurveyor(r *http.Request, id string) (*Surveyor, error) {
 	var sv Surveyor
-	err := s.db.QueryRow(r.Context(), `SELECT id, phone, name, district, home_block, language FROM surveyors WHERE id=$1`, id).
-		Scan(&sv.ID, &sv.Phone, &sv.Name, &sv.District, &sv.Block, &sv.Language)
+	err := s.db.QueryRow(r.Context(), `SELECT id, phone, name, district, home_block, language, test_account FROM surveyors WHERE id=$1`, id).
+		Scan(&sv.ID, &sv.Phone, &sv.Name, &sv.District, &sv.Block, &sv.Language, &sv.TestAccount)
 	if err != nil {
 		return nil, err
 	}
@@ -205,7 +205,7 @@ func (s *Server) handleVillages(w http.ResponseWriter, r *http.Request) {
 	rows, err := s.db.Query(r.Context(), `
 		SELECT v.id, v.name, v.block, v.district FROM villages v
 		JOIN surveyor_blocks b ON b.district = v.district AND b.block = v.block
-		WHERE b.surveyor_id = $1 ORDER BY v.block, v.name`, surveyorFrom(r).ID)
+		WHERE b.surveyor_id = $1 AND v.source <> 'test' ORDER BY v.block, v.name`, surveyorFrom(r).ID)
 	if err != nil {
 		writeErr(w, 500, "db", err.Error())
 		return

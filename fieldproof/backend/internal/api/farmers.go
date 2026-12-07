@@ -59,18 +59,21 @@ type LandIn struct {
 }
 
 type FarmerIn struct {
-	Number           int        `json:"number"`
-	FullName         string     `json:"fullName"`
-	Mobile           string     `json:"mobile"`
-	WhatsappSame     bool       `json:"whatsappSame"`
-	Whatsapp         string     `json:"whatsapp"`
-	OtherMobile      string     `json:"otherMobile"`
-	VillageID        int        `json:"villageId"`
-	TreeInterest     bool       `json:"treeInterest"`
-	AadhaarNameMatch bool       `json:"aadhaarNameMatch"`
-	AadhaarConsent   bool       `json:"aadhaarConsent"`
-	Lands            []LandIn   `json:"lands"`
-	CreatedAt        *time.Time `json:"createdAt"`
+	Number           int    `json:"number"`
+	FullName         string `json:"fullName"`
+	Mobile           string `json:"mobile"`
+	WhatsappSame     bool   `json:"whatsappSame"`
+	Whatsapp         string `json:"whatsapp"`
+	OtherMobile      string `json:"otherMobile"`
+	VillageID        int    `json:"villageId"`
+	TreeInterest     bool   `json:"treeInterest"`
+	AadhaarNameMatch bool   `json:"aadhaarNameMatch"`
+	AadhaarConsent   bool   `json:"aadhaarConsent"`
+	// IsTest: a test farmer, only from a test surveyor account. Set when the
+	// farmer is first saved and never changed after.
+	IsTest    bool       `json:"isTest"`
+	Lands     []LandIn   `json:"lands"`
+	CreatedAt *time.Time `json:"createdAt"`
 }
 
 type LandOut struct {
@@ -112,6 +115,7 @@ type FarmerOut struct {
 	TreeInterest     bool            `json:"treeInterest"`
 	AadhaarNameMatch bool            `json:"aadhaarNameMatch"`
 	AadhaarConsent   bool            `json:"aadhaarConsent"`
+	IsTest           bool            `json:"isTest"`
 	Status           string          `json:"status"`
 	Lands            []LandOut       `json:"lands"`
 	Boundaries       []BoundaryOut   `json:"boundaries"`
@@ -160,9 +164,15 @@ func (s *Server) handlePutFarmer(w http.ResponseWriter, r *http.Request) {
 	if in.WhatsappSame {
 		in.Whatsapp = in.Mobile
 	}
+	if in.IsTest && !sv.TestAccount {
+		writeErr(w, 403, "not_test_account", "Only a test account can add a test farmer.")
+		return
+	}
+	// A place typed by a test account (source 'test') is only for test farmers.
 	var villageOK bool
 	if err := s.db.QueryRow(ctx, `
-		SELECT EXISTS(SELECT 1 FROM villages v WHERE v.id=$1)`, in.VillageID).Scan(&villageOK); err != nil {
+		SELECT EXISTS(SELECT 1 FROM villages v WHERE v.id=$1 AND (v.source <> 'test'
+			OR ($2 AND NOT EXISTS(SELECT 1 FROM farmers f WHERE f.id=$3 AND NOT f.is_test))))`, in.VillageID, in.IsTest, id).Scan(&villageOK); err != nil {
 		writeErr(w, 500, "db", err.Error())
 		return
 	}
@@ -226,14 +236,14 @@ func (s *Server) handlePutFarmer(w http.ResponseWriter, r *http.Request) {
 	code := FarmerCode(number, in.FullName)
 	_, err = tx.Exec(ctx, `
 		INSERT INTO farmers(id, number, code, surveyor_id, full_name, mobile, whatsapp_same, whatsapp, other_mobile,
-			village_id, tree_interest, aadhaar_name_match, aadhaar_consent, client_created_at)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
+			village_id, tree_interest, aadhaar_name_match, aadhaar_consent, client_created_at, is_test)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
 		ON CONFLICT (id) DO UPDATE SET code=EXCLUDED.code, full_name=EXCLUDED.full_name, mobile=EXCLUDED.mobile,
 			whatsapp_same=EXCLUDED.whatsapp_same, whatsapp=EXCLUDED.whatsapp, other_mobile=EXCLUDED.other_mobile,
 			village_id=EXCLUDED.village_id, tree_interest=EXCLUDED.tree_interest,
 			aadhaar_name_match=EXCLUDED.aadhaar_name_match, aadhaar_consent=EXCLUDED.aadhaar_consent, updated_at=now()`,
 		id, number, code, sv.ID, in.FullName, in.Mobile, in.WhatsappSame, in.Whatsapp, in.OtherMobile,
-		in.VillageID, in.TreeInterest, in.AadhaarNameMatch, in.AadhaarConsent, in.CreatedAt)
+		in.VillageID, in.TreeInterest, in.AadhaarNameMatch, in.AadhaarConsent, in.CreatedAt, in.IsTest)
 	if err != nil {
 		writeErr(w, 500, "db", err.Error())
 		return
@@ -284,11 +294,11 @@ func (s *Server) loadFarmer(ctx context.Context, id string) (*FarmerOut, error) 
 	err := s.db.QueryRow(ctx, `
 		SELECT f.id, f.number, f.code, f.full_name, f.mobile, f.whatsapp_same, f.whatsapp, f.other_mobile,
 			v.id, v.name, v.block, v.district, f.tree_interest, f.aadhaar_name_match, f.aadhaar_consent,
-			f.status, f.farm_details, f.created_at, f.submitted_at
+			f.status, f.farm_details, f.created_at, f.submitted_at, f.is_test
 		FROM farmers f JOIN villages v ON v.id=f.village_id WHERE f.id=$1`, id).Scan(
 		&f.ID, &f.Number, &f.Code, &f.FullName, &f.Mobile, &f.WhatsappSame, &f.Whatsapp, &f.OtherMobile,
 		&f.Village.ID, &f.Village.Name, &f.Village.Block, &f.Village.District, &f.TreeInterest,
-		&f.AadhaarNameMatch, &f.AadhaarConsent, &f.Status, &details, &f.CreatedAt, &f.SubmittedAt)
+		&f.AadhaarNameMatch, &f.AadhaarConsent, &f.Status, &details, &f.CreatedAt, &f.SubmittedAt, &f.IsTest)
 	if err != nil {
 		return nil, err
 	}
@@ -526,8 +536,9 @@ func (s *Server) handleFarmDetails(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var n int
-	s.db.QueryRow(ctx, `SELECT count(*) FROM boundaries WHERE farmer_id=$1 AND status='active' AND purpose='onboarding'`, farmerID).Scan(&n)
-	if n == 0 {
+	var isTest bool
+	s.db.QueryRow(ctx, `SELECT (SELECT count(*) FROM boundaries WHERE farmer_id=$1 AND status='active' AND purpose='onboarding'), is_test FROM farmers WHERE id=$1`, farmerID).Scan(&n, &isTest)
+	if n == 0 && !isTest { // only a test farmer may skip the boundary
 		writeErr(w, 409, "no_boundary", "Walk the farm boundary before submitting farm details.")
 		return
 	}

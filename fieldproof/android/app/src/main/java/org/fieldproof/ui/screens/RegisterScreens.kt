@@ -179,6 +179,10 @@ fun FarmerDetailsScreen(nav: Navigator) {
         },
     ) {
         StepHeader(stringResource(R.string.new_farmer_step, 1), stringResource(R.string.farmer_details), 1)
+        if (s.surveyor?.testAccount == true) TestFarmerSwitch(f) { v ->
+            // A typed place is only for test farmers: turning the switch off asks for the place again.
+            edit { if (!v && it.typedPlace) it.copy(isTest = false, typedPlace = false, villageId = null, villageName = "", block = "", district = "") else it.copy(isTest = v) }
+        }
 
         SectionLabel(stringResource(R.string.full_name))
         FpCard { CardRow { FpTextField(f.fullName, { v -> edit { it.copy(fullName = v) } }, stringResource(R.string.full_name_placeholder), Modifier.fillMaxWidth()) } }
@@ -425,7 +429,7 @@ fun LandDetailsScreen(nav: Navigator) {
         l.surveyNo.isBlank() -> R.string.err_survey
         l.areaHa <= 0 -> R.string.err_area
         l.registerAcres < 0.25 || l.registerAcres > l.maxRegisterAcres + 1e-9 -> R.string.err_register_acres
-        f.photos.none { it.landId == l.id && (it.kind == "land_record" || it.kind == "land_record_pdf") } -> R.string.err_record_copy
+        !f.isTest && f.photos.none { it.landId == l.id && (it.kind == "land_record" || it.kind == "land_record_pdf") } -> R.string.err_record_copy
         !l.recordsConsent -> R.string.err_records_consent
         else -> null
     }
@@ -446,6 +450,7 @@ fun LandDetailsScreen(nav: Navigator) {
         },
     ) {
         StepHeader(stringResource(R.string.farmer_step, f.shortName, 3), stringResource(R.string.land_details), 3)
+        TestFarmerTag(f)
         f.lands.forEachIndexed { idx, land ->
             if (f.lands.size > 1) {
                 SectionLabel(stringResource(R.string.survey_number_n, idx + 1), Modifier.padding(top = 8.dp)) {
@@ -513,6 +518,7 @@ fun LandDetailsScreen(nav: Navigator) {
                 }
             }
             Helper(stringResource(R.string.land_record_help))
+            if (f.isTest) Helper(stringResource(R.string.test_skip_land_record), color = Fp.Amber)
             Spacer(Modifier.height(12.dp))
             FpCard {
                 CardRow(minHeight = 60.dp) {

@@ -30,3 +30,7 @@ landcheck-agent/*.txt
 *.private.md
 fieldproof/deploy/aws-resources.txt
 landcheck-agent/.ee-project
+
+# KYC agent: test data never goes in the repo
+kyc-agent/*.json
+kyc-agent/test-farmers/

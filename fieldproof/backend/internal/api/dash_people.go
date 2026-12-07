@@ -34,7 +34,7 @@ func firstTimeRateSQL(svCond string) string {
 	return `(SELECT round(100.0 * avg((x.event = 'approved')::int), 0)::float8 FROM (
 		SELECT DISTINCT ON (e.farmer_id, e.doc) e.event FROM doc_events e
 		JOIN farmers f ON f.id = e.farmer_id JOIN surveyors sv ON sv.id = f.surveyor_id
-		WHERE ` + svCond + ` AND e.event <> 'reuploaded' ORDER BY e.farmer_id, e.doc, e.created_at, e.id) x)`
+		WHERE ` + svCond + ` AND NOT f.is_test AND e.event <> 'reuploaded' ORDER BY e.farmer_id, e.doc, e.created_at, e.id) x)`
 }
 
 func (s *Server) handleDashNGOs(w http.ResponseWriter, r *http.Request) {
@@ -47,11 +47,11 @@ func (s *Server) handleDashNGOs(w http.ResponseWriter, r *http.Request) {
 	}
 	if d := strings.TrimSpace(v.Get("district")); d != "" {
 		q.and(`(n.district = ? OR EXISTS (SELECT 1 FROM surveyor_blocks b JOIN surveyors sv ON sv.id=b.surveyor_id WHERE sv.ngo_user_id=n.id AND b.district=?)
-			OR EXISTS (SELECT 1 FROM farmers f JOIN surveyors sv ON sv.id=f.surveyor_id JOIN villages vv ON vv.id=f.village_id WHERE sv.ngo_user_id=n.id AND f.status='submitted' AND vv.district=?))`, d, d, d)
+			OR EXISTS (SELECT 1 FROM farmers f JOIN surveyors sv ON sv.id=f.surveyor_id JOIN villages vv ON vv.id=f.village_id WHERE sv.ngo_user_id=n.id AND f.status='submitted' AND NOT f.is_test AND vv.district=?))`, d, d, d)
 	}
 	if b := strings.TrimSpace(v.Get("block")); b != "" {
 		q.and(`(EXISTS (SELECT 1 FROM surveyor_blocks b JOIN surveyors sv ON sv.id=b.surveyor_id WHERE sv.ngo_user_id=n.id AND b.block=?)
-			OR EXISTS (SELECT 1 FROM farmers f JOIN surveyors sv ON sv.id=f.surveyor_id JOIN villages vv ON vv.id=f.village_id WHERE sv.ngo_user_id=n.id AND f.status='submitted' AND vv.block=?))`, b, b)
+			OR EXISTS (SELECT 1 FROM farmers f JOIN surveyors sv ON sv.id=f.surveyor_id JOIN villages vv ON vv.id=f.village_id WHERE sv.ngo_user_id=n.id AND f.status='submitted' AND NOT f.is_test AND vv.block=?))`, b, b)
 	}
 	if vs := v.Get("village"); vs != "" {
 		var vid int
@@ -59,7 +59,7 @@ func (s *Server) handleDashNGOs(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, 400, "bad_filter", "village must be a village id")
 			return
 		}
-		q.and(`EXISTS (SELECT 1 FROM farmers f JOIN surveyors sv ON sv.id=f.surveyor_id WHERE sv.ngo_user_id=n.id AND f.status='submitted' AND f.village_id=?)`, vid)
+		q.and(`EXISTS (SELECT 1 FROM farmers f JOIN surveyors sv ON sv.id=f.surveyor_id WHERE sv.ngo_user_id=n.id AND f.status='submitted' AND NOT f.is_test AND f.village_id=?)`, vid)
 	}
 	if t := strings.TrimSpace(v.Get("q")); t != "" {
 		pat := "%" + likeEscape(t) + "%"
@@ -72,7 +72,7 @@ func (s *Server) handleDashNGOs(w http.ResponseWriter, r *http.Request) {
 				UNION SELECT n.district WHERE n.district <> '') dd), '{}'),
 			coalesce((SELECT array_agg(DISTINCT b.block ORDER BY b.block) FROM surveyor_blocks b JOIN surveyors sv ON sv.id=b.surveyor_id WHERE sv.ngo_user_id=n.id), '{}'),
 			(SELECT count(*) FROM surveyors sv WHERE sv.ngo_user_id=n.id),
-			(SELECT count(*) FROM farmers f JOIN surveyors sv ON sv.id=f.surveyor_id WHERE sv.ngo_user_id=n.id AND f.status='submitted'),
+			(SELECT count(*) FROM farmers f JOIN surveyors sv ON sv.id=f.surveyor_id WHERE sv.ngo_user_id=n.id AND f.status='submitted' AND NOT f.is_test),
 			`+firstTimeRateSQL("sv.ngo_user_id = n.id")+`,
 			coalesce((SELECT c.full_name FROM users c WHERE c.id=n.created_by), ''),
 			n.active, n.last_login_at IS NULL, n.last_login_at
@@ -111,6 +111,42 @@ type SurveyorRow struct {
 	SentBack   int        `json:"sentBack"`
 	LastSeenAt *time.Time `json:"lastSeenAt"`
 	Login      string     `json:"login"` // active | never | off
+	// TestAccount: this surveyor may add test farmers (never counted).
+	TestAccount bool `json:"testAccount"`
+}
+
+// handleDashSurveyorTest: the admin marks a surveyor as a test account, whose
+// app then offers the Test farmer switch. Existing farmers don't change.
+func (s *Server) handleDashSurveyorTest(w http.ResponseWriter, r *http.Request) {
+	if dashUserFrom(r).Role != "admin" {
+		writeErr(w, 403, "forbidden", "Only the admin can change test accounts.")
+		return
+	}
+	var in struct {
+		TestAccount *bool `json:"testAccount"`
+	}
+	if !readJSON(w, r, &in) {
+		return
+	}
+	if in.TestAccount == nil {
+		writeErr(w, 400, "bad_input", "testAccount must be true or false")
+		return
+	}
+	id := r.PathValue("id")
+	if !uuidRe.MatchString(id) {
+		writeErr(w, 404, "not_found", "Surveyor not found.")
+		return
+	}
+	tag, err := s.db.Exec(r.Context(), `UPDATE surveyors SET test_account=$1 WHERE id=$2`, *in.TestAccount, id)
+	if err != nil {
+		writeErr(w, 500, "db", err.Error())
+		return
+	}
+	if tag.RowsAffected() == 0 {
+		writeErr(w, 404, "not_found", "Surveyor not found.")
+		return
+	}
+	writeJSON(w, 200, map[string]any{"testAccount": *in.TestAccount})
 }
 
 func (s *Server) handleDashSurveyors(w http.ResponseWriter, r *http.Request) {
@@ -169,9 +205,9 @@ func (s *Server) handleDashSurveyors(w http.ResponseWriter, r *http.Request) {
 		SELECT sv.id, u.id::text, sv.name, coalesce(u.username,''), sv.phone, coalesce(n.full_name,''), coalesce(n.id::text,''),
 			coalesce(sv.state,''), sv.district,
 			coalesce((SELECT array_agg(b.block ORDER BY b.block) FROM surveyor_blocks b WHERE b.surveyor_id=sv.id), '{}'),
-			(SELECT count(*) FROM farmers f WHERE f.surveyor_id=sv.id AND f.status='submitted'),
+			(SELECT count(*) FROM farmers f WHERE f.surveyor_id=sv.id AND f.status='submitted' AND NOT f.is_test),
 			`+sentBack+`, sv.last_seen_at,
-			CASE WHEN u.id IS NOT NULL AND NOT u.active THEN 'off' WHEN sv.last_seen_at IS NULL THEN 'never' ELSE 'active' END
+			CASE WHEN u.id IS NOT NULL AND NOT u.active THEN 'off' WHEN sv.last_seen_at IS NULL THEN 'never' ELSE 'active' END, sv.test_account
 		`+base+`WHERE `+q.where()+` ORDER BY lower(sv.name)`, q.args...)
 	if err != nil {
 		writeErr(w, 500, "db", err.Error())
@@ -180,7 +216,7 @@ func (s *Server) handleDashSurveyors(w http.ResponseWriter, r *http.Request) {
 	list, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (SurveyorRow, error) {
 		var x SurveyorRow
 		err := row.Scan(&x.ID, &x.UserID, &x.Name, &x.Username, &x.Phone, &x.NGO, &x.NgoID, &x.State, &x.District, &x.Blocks,
-			&x.Farmers, &x.SentBack, &x.LastSeenAt, &x.Login)
+			&x.Farmers, &x.SentBack, &x.LastSeenAt, &x.Login, &x.TestAccount)
 		return x, err
 	})
 	if err != nil {
@@ -215,7 +251,7 @@ func (s *Server) handleDashStateLeads(w http.ResponseWriter, r *http.Request) {
 		SELECT u.id, u.full_name, u.username, u.state,
 			(SELECT count(*) FROM users n WHERE n.role='ngo' AND n.state=u.state),
 			(SELECT count(*) FROM surveyors sv WHERE sv.state=u.state),
-			(SELECT count(*) FROM farmers f JOIN surveyors sv ON sv.id=f.surveyor_id JOIN villages v ON v.id=f.village_id WHERE `+farmerState+`=u.state AND f.status='submitted'),
+			(SELECT count(*) FROM farmers f JOIN surveyors sv ON sv.id=f.surveyor_id JOIN villages v ON v.id=f.village_id WHERE `+farmerState+`=u.state AND f.status='submitted' AND NOT f.is_test),
 			u.active, u.last_login_at IS NULL, u.last_login_at
 		FROM users u WHERE u.role='state_lead' ORDER BY u.state, lower(u.full_name)`)
 	if err != nil {

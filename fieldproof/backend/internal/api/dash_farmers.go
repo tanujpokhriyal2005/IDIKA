@@ -20,11 +20,33 @@ type DocState struct {
 	Message   string     `json:"message"`
 	Reviewer  string     `json:"reviewer"`
 	UpdatedAt *time.Time `json:"updatedAt"`
+	// Agent: the agent whose decision this is ("kyc"); with status "new" it was unsure.
+	Agent     string `json:"agent"`
+	AgentNote string `json:"agentNote"`
+	// AgentPrev: a person decided after an agent; the agent's decision was this.
+	AgentPrev   string `json:"agentPrev"`
+	AgentPrevBy string `json:"agentPrevBy"`
+}
+
+// KYCFacts: what the KYC agent read from the Aadhaar's signed QR code.
+type KYCFacts struct {
+	Source      string    `json:"source"`
+	SignatureOK bool      `json:"signatureOk"`
+	Name        string    `json:"name"`
+	District    string    `json:"district"`
+	Place       string    `json:"place"`
+	State       string    `json:"state"`
+	Last4       string    `json:"last4"`
+	NameScore   *float32  `json:"nameScore"`
+	Result      string    `json:"result"`
+	Note        string    `json:"note"`
+	CheckedAt   time.Time `json:"checkedAt"`
 }
 
 type DashFarmerRow struct {
 	ID          string            `json:"id"`
 	Code        string            `json:"code"`
+	IsTest      bool              `json:"isTest"`
 	FullName    string            `json:"fullName"`
 	Village     string            `json:"village"`
 	Block       string            `json:"block"`
@@ -36,10 +58,12 @@ type DashFarmerRow struct {
 	Docs        map[string]string `json:"docs"`
 	Payment     string            `json:"payment"`
 	Plantation  string            `json:"plantation"`
-	Saplings    int               `json:"saplings"`  // paid for, or what fits the land before payment
-	Counted     int               `json:"counted"`   // counted by the farmer at delivery
+	Saplings    int               `json:"saplings"` // paid for, or what fits the land before payment
+	Counted     int               `json:"counted"`  // counted by the farmer at delivery
 	AmountDue   int               `json:"amountDue"`
 	AmountPaid  int               `json:"amountPaid"`
+	KYC         string            `json:"kyc"` // the KYC agent's result: approved | rejected | unsure, "" if not checked
+	PayAt       *time.Time        `json:"payAt"`
 	SubmittedAt *time.Time        `json:"submittedAt"`
 	UpdatedAt   *time.Time        `json:"updatedAt"`
 }
@@ -60,14 +84,16 @@ func (s *Server) handleDashFarmers(w http.ResponseWriter, r *http.Request) {
 	}
 	lim, off := q.arg(f.Size), q.arg((f.Page-1)*f.Size)
 	rows, err := s.db.Query(ctx, `
-		SELECT f.id, f.code, f.full_name, v.name, v.block, v.district, coalesce(v.state, sv.state, ''), sv.name, coalesce(ngo.full_name,''),
+		SELECT f.id, f.code, f.is_test, f.full_name, v.name, v.block, v.district, coalesce(v.state, sv.state, ''), sv.name, coalesce(ngo.full_name,''),
 			(SELECT coalesce(sum(register_acres),0)::float8 FROM lands l WHERE l.farmer_id=f.id),
 			ds.aadhaar, ds.land_record, ds.water_source, ds.boundary, ps.payment, ps.plantation,
 			coalesce(p.timber_count + p.fruit_count, 0), coalesce(pl.timber_counted + pl.fruit_counted, 0), coalesce(p.amount_due, 0), coalesce(p.amount_paid, 0),
+			coalesce(k.result, ''), p.submitted_at,
 			f.submitted_at, greatest(f.submitted_at, p.submitted_at, p.reviewed_at, pl.updated_at)
 		`+farmerFrom+`
 		LEFT JOIN payments p ON p.farmer_id = f.id
 		LEFT JOIN plantations pl ON pl.farmer_id = f.id
+		LEFT JOIN farmer_kyc k ON k.farmer_id = f.id
 		WHERE `+q.where()+` ORDER BY `+farmerOrder(f.Sort)+` LIMIT `+lim+` OFFSET `+off, q.args...)
 	if err != nil {
 		writeErr(w, 500, "db", err.Error())
@@ -76,8 +102,8 @@ func (s *Server) handleDashFarmers(w http.ResponseWriter, r *http.Request) {
 	items, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (DashFarmerRow, error) {
 		var x DashFarmerRow
 		var a, l, wa, b string
-		err := row.Scan(&x.ID, &x.Code, &x.FullName, &x.Village, &x.Block, &x.District, &x.State, &x.Surveyor, &x.NGO, &x.Acres, &a, &l, &wa, &b, &x.Payment, &x.Plantation,
-			&x.Saplings, &x.Counted, &x.AmountDue, &x.AmountPaid, &x.SubmittedAt, &x.UpdatedAt)
+		err := row.Scan(&x.ID, &x.Code, &x.IsTest, &x.FullName, &x.Village, &x.Block, &x.District, &x.State, &x.Surveyor, &x.NGO, &x.Acres, &a, &l, &wa, &b, &x.Payment, &x.Plantation,
+			&x.Saplings, &x.Counted, &x.AmountDue, &x.AmountPaid, &x.KYC, &x.PayAt, &x.SubmittedAt, &x.UpdatedAt)
 		x.Docs = map[string]string{"aadhaar": a, "land_record": l, "water_source": wa, "boundary": b}
 		if x.Saplings == 0 {
 			x.Saplings, _, _ = SaplingsFor(x.Acres, 40)
@@ -135,6 +161,7 @@ type DashFarmerDetail struct {
 	DocFiles   []DashFile          `json:"docFiles"`
 	Docs       map[string]DocState `json:"docs"`
 	History    []DocEvent          `json:"history"`
+	KYC        *KYCFacts           `json:"kyc"`
 	Boundaries []DashBoundary      `json:"boundaries"`
 	Plan       *PlanState          `json:"plan"`
 }
@@ -184,16 +211,17 @@ func (s *Server) dashFarmerDetail(ctx context.Context, id string) (*DashFarmerDe
 	for i, k := range docKeys {
 		d.Docs[k] = DocState{Status: st[i]}
 	}
-	rows, _ = s.db.Query(ctx, `SELECT d.doc, d.message, coalesce(u.full_name,''), coalesce(u.role,''), d.updated_at
+	rows, _ = s.db.Query(ctx, `SELECT d.doc, d.message, coalesce(u.full_name,''), coalesce(u.role,''), d.updated_at, d.agent, d.agent_note, d.agent_prev, d.agent_prev_by
 		FROM farmer_docs d LEFT JOIN users u ON u.id=d.reviewer_id WHERE d.farmer_id=$1`, id)
 	for rows.Next() {
 		var doc, msg, name, role string
 		var at time.Time
-		if err := rows.Scan(&doc, &msg, &name, &role, &at); err != nil {
+		var ds DocState
+		if err := rows.Scan(&doc, &msg, &name, &role, &at, &ds.Agent, &ds.AgentNote, &ds.AgentPrev, &ds.AgentPrevBy); err != nil {
 			rows.Close()
 			return nil, err
 		}
-		ds := d.Docs[doc]
+		ds.Status = d.Docs[doc].Status
 		ds.Message, ds.UpdatedAt = msg, &at
 		if name != "" {
 			ds.Reviewer = name + ", " + roleNames[role]
@@ -203,7 +231,8 @@ func (s *Server) dashFarmerDetail(ctx context.Context, id string) (*DashFarmerDe
 	rows.Close()
 
 	rows, _ = s.db.Query(ctx, `SELECT e.doc, e.event, e.message,
-			coalesce(u.full_name || ', ' || CASE u.role WHEN 'admin' THEN 'Admin' WHEN 'state_lead' THEN 'State lead' WHEN 'ngo' THEN 'NGO' ELSE '' END, s.name || ', Surveyor', ''),
+			coalesce(u.full_name || ', ' || CASE u.role WHEN 'admin' THEN 'Admin' WHEN 'state_lead' THEN 'State lead' WHEN 'ngo' THEN 'NGO' ELSE '' END, s.name || ', Surveyor',
+				CASE e.agent WHEN 'kyc' THEN 'KYC agent' END, ''),
 			e.created_at
 		FROM doc_events e LEFT JOIN users u ON u.id=e.user_id LEFT JOIN surveyors s ON s.id=e.surveyor_id
 		WHERE e.farmer_id=$1 ORDER BY e.created_at, e.id`, id)
@@ -213,6 +242,15 @@ func (s *Server) dashFarmerDetail(ctx context.Context, id string) (*DashFarmerDe
 		return x, err
 	})
 	if err != nil {
+		return nil, err
+	}
+
+	var k KYCFacts
+	err = s.db.QueryRow(ctx, `SELECT source, signature_ok, name_on_card, district_on_card, place_on_card, state_on_card, last4, name_score, result, note, checked_at
+		FROM farmer_kyc WHERE farmer_id=$1`, id).Scan(&k.Source, &k.SignatureOK, &k.Name, &k.District, &k.Place, &k.State, &k.Last4, &k.NameScore, &k.Result, &k.Note, &k.CheckedAt)
+	if err == nil {
+		d.KYC = &k
+	} else if !errors.Is(err, pgx.ErrNoRows) {
 		return nil, err
 	}
 
@@ -307,7 +345,7 @@ func (s *Server) handleDashReview(w http.ResponseWriter, r *http.Request) {
 		msg := strings.TrimSpace(d.Message)
 		switch d.Decision {
 		case "approved":
-			if current[doc] == "missing" {
+			if current[doc] == "missing" || current[doc] == "skipped" {
 				problems = append(problems, docNames[doc]+": nothing was uploaded, so it can't be approved.")
 				continue
 			}
@@ -347,44 +385,14 @@ func (s *Server) handleDashReview(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, "db", err.Error())
 		return
 	}
-	reviewer := u.FullName + ", " + roleNames[u.Role]
-	tasks := []string{} // never null in JSON: the page lists them
+	ds := make([]docDecision, 0, len(decs))
 	for _, d := range decs {
-		msg := d.message
-		if d.decision == "approved" {
-			msg = "" // approvals carry no message
-		}
-		if _, err := tx.Exec(ctx, `
-			INSERT INTO farmer_docs(farmer_id, doc, status, message, reviewer_id, updated_at) VALUES ($1,$2,$3,$4,$5,now())
-			ON CONFLICT (farmer_id, doc) DO UPDATE SET status=EXCLUDED.status, message=EXCLUDED.message, reviewer_id=EXCLUDED.reviewer_id, updated_at=now()`,
-			id, d.doc, d.decision, msg, u.ID); err != nil {
-			writeErr(w, 500, "db", err.Error())
-			return
-		}
-		if _, err := tx.Exec(ctx, `INSERT INTO doc_events(farmer_id, doc, event, message, user_id) VALUES ($1,$2,$3,$4,$5)`,
-			id, d.doc, d.decision, msg, u.ID); err != nil {
-			writeErr(w, 500, "db", err.Error())
-			return
-		}
-		kind := "fix_" + d.doc
-		if d.decision == "approved" {
-			if _, err := tx.Exec(ctx, `UPDATE action_items SET status='done', done_at=now() WHERE farmer_id=$1 AND kind=$2 AND status='open'`, id, kind); err != nil {
-				writeErr(w, 500, "db", err.Error())
-				return
-			}
-			continue
-		}
-		// Only the surveyor who onboarded this farmer gets the task.
-		if _, err := tx.Exec(ctx, `
-			INSERT INTO action_items(surveyor_id, farmer_id, kind, note, doc, reviewer_name, decision, updated_at)
-			VALUES ($1,$2,$3,$4,$5,$6,$7,now())
-			ON CONFLICT (farmer_id, kind) WHERE status = 'open'
-			DO UPDATE SET note=EXCLUDED.note, reviewer_name=EXCLUDED.reviewer_name, decision=EXCLUDED.decision, updated_at=now(), surveyor_id=EXCLUDED.surveyor_id`,
-			surveyorID, id, kind, msg, d.doc, reviewer, d.decision); err != nil {
-			writeErr(w, 500, "db", err.Error())
-			return
-		}
-		tasks = append(tasks, d.doc)
+		ds = append(ds, docDecision{doc: d.doc, decision: d.decision, message: d.message})
+	}
+	tasks, err := applyDocDecisions(ctx, tx, id, surveyorID, decider{userID: u.ID, label: u.FullName + ", " + roleNames[u.Role]}, ds)
+	if err != nil {
+		writeErr(w, 500, "db", err.Error())
+		return
 	}
 	if err := tx.Commit(ctx); err != nil {
 		writeErr(w, 500, "db", err.Error())

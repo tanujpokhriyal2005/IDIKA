@@ -37,7 +37,7 @@ func (s *Server) adminAt(ctx context.Context, lat, lng float64) (district, block
 		WITH p AS (SELECT ST_SetSRID(ST_MakePoint($2, $1), 4326) AS pt)
 		SELECT COALESCE(
 		         (SELECT d.name_clean FROM osm_admin d, p WHERE d.admin_level = '5' AND ST_Contains(d.geom, p.pt) ORDER BY ST_Area(d.geom) LIMIT 1),
-		         (SELECT v.district FROM villages v WHERE v.block = b.name_clean GROUP BY v.district ORDER BY count(*) DESC LIMIT 1)),
+		         (SELECT v.district FROM villages v WHERE v.block = b.name_clean AND v.source <> 'test' GROUP BY v.district ORDER BY count(*) DESC LIMIT 1)),
 		       b.name_clean
 		FROM osm_admin b, p
 		WHERE b.admin_level = '6' AND ST_Contains(b.geom, p.pt)
@@ -49,7 +49,7 @@ func (s *Server) adminAt(ctx context.Context, lat, lng float64) (district, block
 }
 
 func (s *Server) blocksOf(ctx context.Context, district string) ([]string, error) {
-	rows, err := s.db.Query(ctx, `SELECT DISTINCT block FROM villages WHERE district=$1 ORDER BY block`, district)
+	rows, err := s.db.Query(ctx, `SELECT DISTINCT block FROM villages WHERE district=$1 AND source <> 'test' ORDER BY block`, district)
 	if err != nil {
 		return nil, err
 	}
@@ -57,7 +57,7 @@ func (s *Server) blocksOf(ctx context.Context, district string) ([]string, error
 }
 
 func (s *Server) villagesOf(ctx context.Context, district, block string) ([]Village, error) {
-	rows, err := s.db.Query(ctx, `SELECT id, name, block, district FROM villages WHERE district=$1 AND block=$2 ORDER BY name`, district, block)
+	rows, err := s.db.Query(ctx, `SELECT id, name, block, district FROM villages WHERE district=$1 AND block=$2 AND source <> 'test' ORDER BY name`, district, block)
 	if err != nil {
 		return nil, err
 	}
@@ -93,7 +93,7 @@ func (s *Server) handleLocate(w http.ResponseWriter, r *http.Request) {
 	err = s.db.QueryRow(ctx, `
 		SELECT id, name, block, district,
 		       ST_Distance(ST_SetSRID(ST_MakePoint(lng, lat), 4326)::geography, ST_SetSRID(ST_MakePoint($4, $3), 4326)::geography)
-		FROM villages WHERE district=$1 AND block=$2 AND lat IS NOT NULL
+		FROM villages WHERE district=$1 AND block=$2 AND lat IS NOT NULL AND source <> 'test'
 		ORDER BY ST_SetSRID(ST_MakePoint(lng, lat), 4326) <-> ST_SetSRID(ST_MakePoint($4, $3), 4326) LIMIT 1`,
 		district, block, lat, lng).Scan(&v.ID, &v.Name, &v.Block, &v.District, &res.Distance)
 	if err == nil && res.Distance < 8000 {
@@ -205,12 +205,12 @@ func (s *Server) locateByNominatim(ctx context.Context, lat, lng float64) (*Loca
 	}
 	// Use the spelling already in the database when it is the same place ("Pune District" -> "Pune").
 	var known string
-	if s.db.QueryRow(ctx, `SELECT district FROM villages WHERE regexp_replace(lower(district), '[^a-z0-9]|h', '', 'g') = regexp_replace(lower($1), '[^a-z0-9]|h', '', 'g') LIMIT 1`, trimAdmin(a.District)).Scan(&known) == nil {
+	if s.db.QueryRow(ctx, `SELECT district FROM villages WHERE source <> 'test' AND regexp_replace(lower(district), '[^a-z0-9]|h', '', 'g') = regexp_replace(lower($1), '[^a-z0-9]|h', '', 'g') LIMIT 1`, trimAdmin(a.District)).Scan(&known) == nil {
 		a.District = known
 	} else {
 		a.District = trimAdmin(a.District)
 	}
-	if s.db.QueryRow(ctx, `SELECT block FROM villages WHERE district=$1 AND regexp_replace(lower(block), '[^a-z0-9]|h', '', 'g') = regexp_replace(lower($2), '[^a-z0-9]|h', '', 'g') LIMIT 1`, a.District, a.Block).Scan(&known) == nil {
+	if s.db.QueryRow(ctx, `SELECT block FROM villages WHERE district=$1 AND source <> 'test' AND regexp_replace(lower(block), '[^a-z0-9]|h', '', 'g') = regexp_replace(lower($2), '[^a-z0-9]|h', '', 'g') LIMIT 1`, a.District, a.Block).Scan(&known) == nil {
 		a.Block = known
 	}
 	res := &LocateResult{District: a.District, Block: a.Block}
@@ -243,4 +243,60 @@ func (s *Server) locateByNominatim(ctx context.Context, lat, lng float64) (*Loca
 		return nil, err
 	}
 	return res, nil
+}
+
+// ---------- test accounts: any place in India ----------
+
+// POST /v1/places/test-village {state, district, block, village}
+// A test account registers test farmers whose Aadhaar may be from anywhere, so
+// it may type the place instead of taking it from GPS. The spelling already in
+// the database is used when it is the same place. A new place is saved with
+// source 'test' and never offered to real surveyors (see blocksOf, villagesOf).
+func (s *Server) handleTestVillage(w http.ResponseWriter, r *http.Request) {
+	if !surveyorFrom(r).TestAccount {
+		writeErr(w, 403, "not_test_account", "Only a test account can type a place.")
+		return
+	}
+	var in struct {
+		State    string `json:"state"`
+		District string `json:"district"`
+		Block    string `json:"block"`
+		Village  string `json:"village"`
+	}
+	if !readJSON(w, r, &in) {
+		return
+	}
+	clean := func(x string) string { return strings.Join(strings.Fields(x), " ") }
+	state, district, block, village := canonicalState(clean(in.State)), trimAdmin(clean(in.District)), trimAdmin(clean(in.Block)), clean(in.Village)
+	if !validState(state) {
+		writeErr(w, 400, "bad_state", "Choose the state.")
+		return
+	}
+	for _, x := range []string{district, block, village} {
+		if n := len([]rune(x)); n < 2 || n > 80 {
+			writeErr(w, 400, "bad_place", "Type the district, block and village.")
+			return
+		}
+	}
+	ctx := r.Context()
+	norm := `regexp_replace(lower(%s), '[^a-z0-9]|h', '', 'g')`
+	var known string
+	if s.db.QueryRow(ctx, `SELECT district FROM villages WHERE `+fmt.Sprintf(norm, "district")+` = `+fmt.Sprintf(norm, "$1")+` LIMIT 1`, district).Scan(&known) == nil {
+		district = known
+	}
+	if s.db.QueryRow(ctx, `SELECT block FROM villages WHERE district=$1 AND `+fmt.Sprintf(norm, "block")+` = `+fmt.Sprintf(norm, "$2")+` LIMIT 1`, district, block).Scan(&known) == nil {
+		block = known
+	}
+	if s.db.QueryRow(ctx, `SELECT name FROM villages WHERE district=$1 AND block=$2 AND `+fmt.Sprintf(norm, "name")+` = `+fmt.Sprintf(norm, "$3")+` LIMIT 1`, district, block, village).Scan(&known) == nil {
+		village = known
+	}
+	var v Village
+	err := s.db.QueryRow(ctx, `INSERT INTO villages(district, block, name, source, state) VALUES ($1,$2,$3,'test',$4)
+		ON CONFLICT (district, block, name) DO UPDATE SET state = COALESCE(villages.state, EXCLUDED.state)
+		RETURNING id, name, block, district`, district, block, village, state).Scan(&v.ID, &v.Name, &v.Block, &v.District)
+	if err != nil {
+		writeErr(w, 500, "db", err.Error())
+		return
+	}
+	writeJSON(w, 200, v)
 }

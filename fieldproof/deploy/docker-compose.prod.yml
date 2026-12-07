@@ -48,6 +48,18 @@ services:
     mem_limit: 700m
     restart: always
 
+  # KYC agent: reads the Aadhaar QR code of farmers waiting for review, checks UIDAI's
+  # signature and the name. Talks only to the API's internal agent port (8081, never
+  # published). KYC_SCOPE=test checks only test farmers; set "all" to check everyone.
+  kyc:
+    build: ./kyc
+    depends_on: [api]
+    environment:
+      API_URL: http://api:8081
+      KYC_SCOPE: ${KYC_SCOPE:-test}
+    mem_limit: 600m
+    restart: always
+
   caddy:
     image: caddy:2
     depends_on: [api]

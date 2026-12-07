@@ -90,6 +90,9 @@ td.wrap { white-space: normal; min-width: 160px; }
 .p-rejected { background: var(--red-t); color: var(--red); }
 .p-pending { background: var(--amber-t); color: var(--amber-text); }
 .p-missing { background: #F2F2F7; color: var(--text3); }
+.p-skipped { background: #F2F2F7; color: var(--text2); }
+.tbadge { display: inline-block; vertical-align: middle; font-size: 11px; font-weight: 700; letter-spacing: .05em; color: var(--amber-d); background: #fff; border: 1px solid #F5C97A; border-radius: 99px; padding: 1px 8px; margin-left: 6px; }
+h1 .tbadge { font-size: 13px; padding: 3px 10px; }
 .p-off { background: #F2F2F7; color: var(--text2); }
 .p-step { background: #EEF2F7; color: #344054; }
 .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 14px; }
@@ -171,6 +174,13 @@ a.tile:hover { border-color: #D6D6DC; color: var(--text); }
 .decide button:disabled { color: var(--text3); background: #F7F7F9; }
 textarea { width: 100%; min-height: 84px; border: 1px solid var(--input); border-radius: 10px; padding: 10px 12px; font: 400 15px/21px Inter, sans-serif; resize: vertical; }
 .lastdec { margin-top: 12px; padding: 10px 12px; border-radius: 10px; background: #F7F7F9; font-size: 13px; line-height: 19px; color: #3A3A3C; }
+.lastdec.ai { background: #F1ECFF; }
+.ai-tag { display: flex; width: fit-content; align-items: center; gap: 6px; font-size: 11px; font-weight: 700; letter-spacing: .04em; color: #5B3FD6; background: #fff; border: 1px solid #D6CCFF; border-radius: 99px; padding: 2px 9px; margin-bottom: 6px; }
+.ai-tag i { width: 7px; height: 7px; border-radius: 50%; background: #5B3FD6; }
+.lastdec .why { color: var(--text2); margin-top: 2px; }
+.lastdec .was { color: var(--text2); margin-top: 6px; }
+.ff label.testtog { display: inline-flex; align-items: center; gap: 6px; font-weight: 600; cursor: pointer; }
+.ff label.testtog input { accent-color: var(--amber-d); width: 15px; height: 15px; }
 .map { height: 260px; border-radius: 12px; margin-top: 14px; background: #DDE3D5; }
 .savebar { position: sticky; bottom: 0; z-index: 5; display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 14px 20px; background: #fff; border: 1px solid var(--line); border-radius: 14px; box-shadow: 0 -4px 18px rgba(0,0,0,.05); flex-wrap: wrap; }
 .history li { margin: 0 0 8px; font-size: 14px; line-height: 20px; }
@@ -389,3 +399,9 @@ td.n { color: var(--text3); }
 .lc-act.play:hover { background: var(--green-t); border-color: var(--green-b); }
 .lc-act.del:hover { color: var(--red); background: var(--red-t); border-color: #F5C2C0; }
 .lc-act:disabled { opacity: .5; cursor: default; }
+/* Farmers: Approved / Needs review inside a stage tab */
+.stseg button em { font-style: normal; font-weight: 500; color: var(--text3); margin-left: 4px; }
+.stseg button.on.ok { color: var(--green-text); }
+.stseg button.on.not { color: var(--amber-text); }
+.stseg button.on em { color: inherit; opacity: .75; }
+.sthelp { font-size: 13px; }

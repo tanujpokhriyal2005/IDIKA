@@ -158,7 +158,7 @@ class Repository(private val ctx: Context) {
             id = r.id, number = r.number, code = r.code, fullName = r.fullName, mobile = r.mobile, mobileConfirm = r.mobile,
             whatsappSame = r.whatsappSame, whatsapp = r.whatsapp, otherMobile = r.otherMobile,
             villageId = r.village.id, villageName = r.village.name, block = r.village.block, district = r.village.district,
-            treeInterest = r.treeInterest, aadhaarNameMatch = r.aadhaarNameMatch, aadhaarConsent = r.aadhaarConsent,
+            treeInterest = r.treeInterest, aadhaarNameMatch = r.aadhaarNameMatch, aadhaarConsent = r.aadhaarConsent, isTest = r.isTest,
             lands = r.lands.map { Land(it.id, it.surveyNo, it.areaHa, it.registerAcres, it.ownerType, it.recordsConsent) },
             boundaries = r.boundaries.orEmpty().map {
                 Boundary(it.id, it.landId, it.points, it.areaM2, it.walkedM ?: 0.0, it.accuracyM ?: 0.0, 0, 0, synced = true)
@@ -186,6 +186,13 @@ class Repository(private val ctx: Context) {
         vs
     } catch (e: Exception) {
         _state.value.villages.filter { it.district == district && it.block == block }.sortedBy { it.name }
+    }
+
+    /** Test accounts only: the server finds or saves the typed place and returns its village. */
+    suspend fun testVillage(state: String, district: String, block: String, village: String): Village {
+        val v = track { api.testVillage(TestPlaceIn(state, district, block, village)) }
+        update { s -> s.copy(villages = (s.villages + v).distinctBy { it.id }) }
+        return v
     }
 
     fun blocksFor(district: String): List<String> =
@@ -266,6 +273,22 @@ class Repository(private val ctx: Context) {
         update { s -> s.copy(walkSnapshot = null, outbox = s.outbox.filterNot { op -> op.type == "put_boundary" && op.farmerId == farmerId && s.farmers[farmerId]?.boundaries?.none { it.id == op.refId } == true }) }
         enqueue(OutboxOp(type = "put_boundary", farmerId = farmerId, refId = b.id))
         return b
+    }
+
+    /** Test farmers only: a boundary from a sample shape or a KML file, saved like a walk. */
+    suspend fun saveTestBoundary(farmerId: String, landId: String?, ring: List<org.fieldproof.geo.LatLng>) {
+        val f = _state.value.farmers[farmerId] ?: return
+        if (!f.isTest) return
+        val now = System.currentTimeMillis()
+        val pts = ring.mapIndexed { i, p -> org.fieldproof.geo.BoundaryPoint(p.lat, p.lng, 5.0, now + i * 1000L) }
+        val c = CapturedBoundary(pts, org.fieldproof.geo.Geo.area(ring), org.fieldproof.geo.Geo.perimeter(ring), org.fieldproof.geo.Geo.perimeter(ring),
+            5.0, now, now + pts.size * 1000L, 0.0, false)
+        saveBoundary(farmerId, landId, c, null)
+    }
+
+    /** Test farmers only: go on to farm details without a boundary. */
+    suspend fun skipTestBoundary(farmerId: String) {
+        updateFarmer(farmerId) { f -> if (f.isTest && f.status == "registered") f.copy(status = "boundary_done") else f }
     }
 
     fun saveFarmDetailsDraft(farmerId: String, d: FarmDetails) = editFarmer(farmerId) { it.copy(farmDetails = d) }
@@ -431,6 +454,7 @@ class Repository(private val ctx: Context) {
                     aadhaarNameMatch = f.aadhaarNameMatch, aadhaarConsent = f.aadhaarConsent,
                     lands = f.lands.map { LandOut(it.id, it.surveyNo, it.areaHa, it.registerAcres, it.ownerType, it.recordsConsent) },
                     createdAt = isoOrNull(f.createdAt),
+                    isTest = f.isTest,
                 ))
                 updateFarmer(f.id) { it.copy(number = r.number, code = r.code) }
             }

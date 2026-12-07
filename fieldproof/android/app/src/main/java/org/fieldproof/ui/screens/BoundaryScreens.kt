@@ -170,6 +170,7 @@ fun BoundaryIntroScreen(nav: Navigator, farmerId: String, landId: String?, purpo
         },
     ) {
         StepHeader(walkHeaderCaption(f, purpose), walkTitle(purpose), if (purpose == "onboarding") 4 else null)
+        if (purpose == "onboarding") TestFarmerTag(f)
         if (purpose != "onboarding") Helper(stringResource(if (purpose == "pre_plant") R.string.walk_pre_plant_help else R.string.walk_post_plant_help))
         if (land != null && f.lands.size > 1) Helper(stringResource(R.string.walking_parcel, land.surveyNo, String.format(Locale.US, "%.2f", land.areaAcres)))
         Spacer(Modifier.height(16.dp))
@@ -237,6 +238,7 @@ fun BoundaryIntroScreen(nav: Navigator, farmerId: String, landId: String?, purpo
             }
         }
         Helper(stringResource(R.string.walk_rule_note))
+        if (purpose == "onboarding" && f.status != "submitted" && !restored) TestBoundaryOptions(nav, f, landId) { walk.close() }
         Spacer(Modifier.height(16.dp))
     }
 }
