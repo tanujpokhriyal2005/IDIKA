@@ -405,3 +405,7 @@ td.n { color: var(--text3); }
 .stseg button.on.not { color: var(--amber-text); }
 .stseg button.on em { color: inherit; opacity: .75; }
 .sthelp { font-size: 13px; }
+/* A count bar at the top of a list card (Surveyors) needs no top line. */
+.card > .ff:first-child { border-top: 0; border-bottom: 1px solid var(--line2); }
+/* Location alone in its card, above the tabs */
+#locf .fr, #filters > .fr:only-child { padding-bottom: 12px; }

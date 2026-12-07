@@ -125,8 +125,9 @@ export async function surveyorsPage({ el, app, query }) {
   let seq = 0;
   render(el, html`<div class="head"><div><h1>Surveyors</h1><div class="sub">${me.role === 'ngo' ? `Surveyors of ${me.fullName}` : me.role === 'state_lead' ? `Surveyors in ${me.state}` : 'Surveyors in every state'} · they sign in on the phone app with OTP</div></div>
     <div class="actions"><label class="sr" for="q">Search surveyors</label><input id="q" class="input search" type="search" placeholder="Search name, username or mobile" value="${f.q}"></div></div>
+    <div class="card fp" id="filters"></div>
     <div class="tabs" id="tabs"></div>
-    <div class="card fp" id="filters"></div><div class="card" id="list"><div class="loading">Loading…</div></div>`);
+    <div class="card" id="list"><div class="loading">Loading…</div></div>`);
 
   async function load() {
     const my = ++seq;
@@ -137,13 +138,13 @@ export async function surveyorsPage({ el, app, query }) {
       render($('#tabs', el), html`${[['', `All · ${c.all}`], ['fix', `Have items to fix · ${c.fix}`], ['stale', `Not synced in 7 days · ${c.stale}`], ['never', `Not signed in yet · ${c.never}`]]
         .map(([k, l]) => html`<button class="tab ${f.quick === k ? 'on' : ''}" data-quick="${k}">${l}</button>`)}`);
       const any = f.ngo || f.district || f.block || f.q || f.quick;
-      render($('#filters', el), html`<div class="fr"><span class="gl">Filter</span><div class="chips">
-          ${me.role !== 'ngo' ? chip({ id: 'ngo', label: 'NGO', icon: icon.users, value: f.ngo, options: o.ngos.map((n) => ({ value: n.id, label: n.name })), placeholder: 'All' }) : ''}
+      render($('#filters', el), html`<div class="fr"><span class="gl">Location</span><div class="chips">
           ${chip({ id: 'district', label: 'District', icon: icon.pin, value: f.district, options: o.districts.map((d) => ({ value: d, label: d })), placeholder: 'All' })}
           ${chip({ id: 'block', label: 'Block', icon: icon.pin, value: f.block, options: o.blocks.map((b) => ({ value: b, label: b })), placeholder: f.district ? 'All' : 'Pick a district', disabled: !f.district })}
-        </div></div>
-        <div class="ff"><span><b>${fmtInt(data.total)}</b> surveyor${data.total === 1 ? '' : 's'}</span><span class="right"><button class="linkbtn" id="clear" ${any ? '' : 'disabled'}>Clear all</button></span></div>`);
-      render($('#list', el), data.items.length ? html`<div class="tw"><table>
+          ${me.role !== 'ngo' ? chip({ id: 'ngo', label: 'NGO', icon: icon.users, value: f.ngo, options: o.ngos.map((n) => ({ value: n.id, label: n.name })), placeholder: 'All' }) : ''}
+        </div></div>`);
+      const foot = html`<div class="ff"><span><b>${fmtInt(data.total)}</b> surveyor${data.total === 1 ? '' : 's'}</span><span class="right"><button class="linkbtn" id="clear" ${any ? '' : 'disabled'}>Clear all</button></span></div>`;
+      render($('#list', el), data.items.length ? html`${foot}<div class="tw"><table>
         <tr><th>Surveyor</th>${me.role !== 'ngo' ? html`<th>NGO</th>` : ''}${me.role === 'admin' ? html`<th>State</th>` : ''}<th>District · blocks</th><th>Farmers</th><th>Sent back</th><th>Last synced</th><th>Login</th><th></th></tr>
         ${data.items.map((s) => html`<tr>
           <td><b>${s.name}</b>${s.testAccount ? html`<span class="tbadge" title="May add test farmers">TEST ACCOUNT</span>` : ''}<div class="code">${s.username ? `${s.username} · ` : ''}${phone(s.phone)}</div></td>

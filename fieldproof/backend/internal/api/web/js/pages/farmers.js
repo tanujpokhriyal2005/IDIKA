@@ -103,8 +103,9 @@ export default async function farmersPage({ el, app, query, navigate }) {
         <button class="btn" id="csv">Download CSV</button>
       </div>
     </div>
-    <div class="tabs" id="qtabs" role="tablist" aria-label="Quick views"></div>
-    <div class="card fp" id="filters"><div class="loading" style="padding:18px">Loading filters…</div></div>
+    <div class="card fp" id="locf"><div class="loading" style="padding:18px">Loading filters…</div></div>
+    <div class="tabs" id="qtabs" role="tablist" aria-label="Stages"></div>
+    <div class="card fp" id="filters"></div>
     <div class="card" id="list"><div class="loading">Loading farmers…</div></div>`);
 
   const listParams = () => {
@@ -128,13 +129,9 @@ export default async function farmersPage({ el, app, query, navigate }) {
     if (f.plantation) tags.push(['plantation', `Plantation: ${PLANT_LABELS[f.plantation] || f.plantation}`]);
     return tags.map(([k, label]) => html`<span class="tagx">${label}<button data-clear="${k}" aria-label="Remove this filter">×</button></span>`);
   }
-  function filterPanel() {
+  function locPanel() {
     const o = opts || { states: [], districts: [], blocks: [], villages: [], ngos: [], surveyors: [] };
-    const anyFilter = KEYS.some((k) => !['sort', 'page', 'q', 'stage'].includes(k) && f[k]) || f.q;
     const showState = me.role === 'admin' && o.states.length > 0;
-    const st = stageOf();
-    const c = counts?.stages?.[st.key || 'all'];
-    const n = (v) => (c ? html` <em>${fmtInt(v)}</em>` : '');
     return html`
       <div class="fr"><span class="gl">Location</span><div class="chips">
         ${showState ? chip({ id: 'state', label: 'State', icon: icon.flag, value: f.state, options: o.states.map((s) => ({ value: s, label: s })), placeholder: 'All' }) : ''}
@@ -143,7 +140,14 @@ export default async function farmersPage({ el, app, query, navigate }) {
         ${chip({ id: 'village', label: 'Village', icon: icon.home, value: f.village, options: o.villages.map((v) => ({ value: v.id, label: v.name })), placeholder: f.block ? 'All' : 'Pick a block', disabled: !f.block, title: f.block ? '' : 'Choose a block first' })}
         ${me.role !== 'ngo' ? chip({ id: 'ngo', label: 'NGO', icon: icon.users, value: f.ngo, options: o.ngos.map((x) => ({ value: x.id, label: x.name })), placeholder: 'All' }) : ''}
         ${chip({ id: 'surveyor', label: 'Surveyor', icon: icon.user, value: f.surveyor, options: o.surveyors.map((x) => ({ value: x.id, label: x.name })), placeholder: 'All' })}
-      </div></div>
+      </div></div>`;
+  }
+  function filterPanel() {
+    const anyFilter = KEYS.some((k) => !['sort', 'page', 'q', 'stage'].includes(k) && f[k]) || f.q;
+    const st = stageOf();
+    const c = counts?.stages?.[st.key || 'all'];
+    const n = (v) => (c ? html` <em>${fmtInt(v)}</em>` : '');
+    return html`
       <div class="fr"><span class="gl">${st.key ? `${st.label} status` : 'Status'}</span><div class="chips">
         <div class="seg stseg" role="radiogroup" aria-label="Status">
           <button class="${!f.show ? 'on' : ''}" data-show="" role="radio" aria-checked="${f.show ? 'false' : 'true'}">All${n(c?.total)}</button>
@@ -240,13 +244,14 @@ export default async function farmersPage({ el, app, query, navigate }) {
       const [o, data] = await Promise.all([optsReq, listReq]);
       if (my !== seq) return; // a newer filter change is on its way
       opts = o; optsKey = key;
+      render($('#locf', el), locPanel());
       render($('#filters', el), filterPanel());
       render($('#list', el), table(data));
       $('#count', el).innerHTML = `<b>${fmtInt(data.total)}</b> farmer${data.total === 1 ? '' : 's'} match`;
     } catch (e) {
       if (my !== seq) return;
       render($('#list', el), errorBox(e, true));
-      if (!opts) render($('#filters', el), filterPanel());
+      if (!opts) { render($('#locf', el), locPanel()); render($('#filters', el), filterPanel()); }
     } finally {
       if (my === seq) $('#list', el).style.opacity = '';
     }
