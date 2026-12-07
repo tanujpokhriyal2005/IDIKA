@@ -699,5 +699,10 @@
     <string name="test_place_title">Place of the test farmer</string>
     <string name="test_place_help">Type the place as on the farmer\'s Aadhaar, so it can be from any district. Only for test farmers.</string>
     <string name="test_state">State</string>
+    <string name="test_gallery_front">Front from the gallery</string>
+    <string name="test_gallery_back">Back from the gallery</string>
+    <string name="test_gallery_note">Test farmers only: pick a saved photo or e-Aadhaar instead of the camera. Real farmers must use the camera.</string>
+    <string name="test_gallery_busy">Preparing the photo…</string>
+    <string name="test_gallery_failed">Couldn\'t open this image. Choose a JPG or PNG photo.</string>
     <string name="test_place_failed">Couldn\'t save the place. Check the internet and try again.</string>
 </resources>

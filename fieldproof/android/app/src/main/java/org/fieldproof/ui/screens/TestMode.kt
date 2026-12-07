@@ -18,6 +18,11 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.activity.result.PickVisualMediaRequest
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import org.fieldproof.photo.PhotoProcessing
+import java.io.File
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
@@ -274,4 +279,51 @@ private fun TestPlaceDialog(f: Farmer, onDismiss: () -> Unit, onSaved: (org.fiel
         dismissButton = { TextButton(onClick = onDismiss, enabled = !saving) { Text(stringResource(R.string.cancel), color = Fp.Text2) } },
         containerColor = Color.White,
     )
+}
+
+/**
+ * Aadhaar step, test farmers only: take the front and back from the gallery
+ * (e.g. a saved e-Aadhaar), to try the KYC agent without the card in hand.
+ * Same processing as a camera photo, without the location stamp.
+ */
+@Composable
+fun TestAadhaarGallery(f: Farmer, onPhoto: (org.fieldproof.data.Photo) -> Unit) {
+    if (!f.isTest) return
+    val app = FieldproofApp.instance
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var kind by remember { mutableStateOf<String?>(null) }
+    var busy by remember { mutableStateOf(false) }
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri: Uri? ->
+        val k = kind
+        kind = null
+        if (uri == null || k == null) return@rememberLauncherForActivityResult
+        busy = true
+        scope.launch {
+            val photo = runCatching {
+                withContext(Dispatchers.IO) {
+                    val raw = File(ctx.cacheDir, "raw-${System.currentTimeMillis()}.img")
+                    ctx.contentResolver.openInputStream(uri)!!.use { input -> raw.outputStream().use { input.copyTo(it) } }
+                    val id = org.fieldproof.data.newId()
+                    val p = PhotoProcessing.process(raw, File(app.repo.photoDir, "$id.jpg"), null, stamp = false)
+                    // Test only: no sharpness gate, the agent says if it can't read it.
+                    org.fieldproof.data.Photo(id, k, p.file.absolutePath, "image/jpeg", null, null, null, null, p.capturedAt, p.sharpness, readable = true)
+                }
+            }.getOrNull()
+            busy = false
+            if (photo == null) Toast.makeText(ctx, ctx.getString(R.string.test_gallery_failed), Toast.LENGTH_LONG).show() else onPhoto(photo)
+        }
+    }
+    fun pick(k: String) {
+        if (busy) return
+        kind = k
+        picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+    }
+    SectionLabel(stringResource(R.string.test_section))
+    AmberCard {
+        OptionRow(Lucide.Image, stringResource(R.string.test_gallery_front)) { pick("aadhaar_front") }
+        RowDivider(start = 58.dp)
+        OptionRow(Lucide.Image, stringResource(R.string.test_gallery_back)) { pick("aadhaar_back") }
+    }
+    Helper(stringResource(if (busy) R.string.test_gallery_busy else R.string.test_gallery_note))
 }

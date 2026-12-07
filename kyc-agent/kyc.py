@@ -26,6 +26,8 @@ from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import padding
 
 HERE = Path(__file__).resolve().parent
+# Longest photo side the QR reader works on (memory: the agent has 600 MB).
+MAX_SIDE = 2400
 # UIDAI's public certificates for Secure QR / offline e-KYC, newest first, from
 # https://uidai.gov.in/en/aadhaar-paperless-offline-e-kyc
 CERT_FILES = sorted(HERE.glob("uidai_*.cer"), reverse=True)
@@ -57,10 +59,10 @@ def _detectors():
 def read_qr(img):
     """Text of the first QR code found, trying a few sizes; None if none."""
     wechat, plain = _detectors()
-    h, w = img.shape[:2]
-    scales = [1.0, 0.5, 1.5, 0.75, 2.0]
-    if max(h, w) > 2600:
-        scales = [0.5, 0.75, 1.0, 0.35]
+    side = max(img.shape[:2])
+    # Never try a size above MAX_SIDE: the QR detector's memory grows with the
+    # image, and the agent has 600 MB (a 4000 px try needed more).
+    scales = [s for s in (1.0, 0.5, 1.5, 0.75, 2.0) if side * s <= MAX_SIDE] or [MAX_SIDE / side]
     for s in scales:
         im = img if s == 1.0 else cv2.resize(img, None, fx=s, fy=s, interpolation=cv2.INTER_AREA if s < 1 else cv2.INTER_CUBIC)
         texts, _ = wechat.detectAndDecode(im)
@@ -81,11 +83,11 @@ def read_image(data: bytes):
     img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
     if img is None:
         return None
-    # Photos taken sideways: the detectors handle rotation, but very large
-    # phone photos are slow, so cap the size.
+    # Phone cameras give 4000 px and more: shrink to MAX_SIDE first, which
+    # still leaves several pixels per QR module on an Aadhaar photo.
     h, w = img.shape[:2]
-    if max(h, w) > 4000:
-        f = 4000 / max(h, w)
+    if max(h, w) > MAX_SIDE:
+        f = MAX_SIDE / max(h, w)
         img = cv2.resize(img, None, fx=f, fy=f, interpolation=cv2.INTER_AREA)
     return img
 

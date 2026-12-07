@@ -309,6 +309,7 @@ fun AadhaarScreen(nav: Navigator, args: Screen.Aadhaar) {
             PhotoSlot(Modifier.weight(1f), stringResource(R.string.front), front) { camera = "aadhaar_front" }
             PhotoSlot(Modifier.weight(1f), stringResource(R.string.back_side), back) { camera = "aadhaar_back" }
         }
+        TestAadhaarGallery(f) { p -> scope.launch { repo.addPhoto(f.id, p) } }
         SectionLabel(stringResource(R.string.check))
         FpCard {
             CardRow(minHeight = 60.dp) {

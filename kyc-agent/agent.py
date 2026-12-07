@@ -32,6 +32,49 @@ def call(method, path, body=None, raw=False):
 
 failed = {}  # (farmer, photos) -> tries, so one bad case never blocks the queue
 
+# A photo can kill the process (out of memory) before any error is caught. The
+# case being checked is written to disk first; finding it there after a restart
+# means it killed the agent. After CRASH_LIMIT kills it goes to a person.
+STATE_DIR = os.environ.get("KYC_STATE_DIR", "/tmp")
+CURRENT = os.path.join(STATE_DIR, "kyc-current")
+CRASHES = os.path.join(STATE_DIR, "kyc-crashes.json")
+CRASH_LIMIT = 2
+
+
+def job_key(job):
+    return job["farmerId"] + ":" + ",".join(job["fileIds"])
+
+
+def load_crashes():
+    try:
+        with open(CRASHES) as f:
+            crashes = json.load(f)
+    except (OSError, ValueError):
+        crashes = {}
+    try:
+        with open(CURRENT) as f:
+            key = f.read().strip()
+        os.remove(CURRENT)
+        if key:
+            crashes[key] = crashes.get(key, 0) + 1
+            print(f"the last case stopped the agent ({crashes[key]} time(s))", flush=True)
+            with open(CRASHES, "w") as f:
+                json.dump(crashes, f)
+    except OSError:
+        pass
+    return crashes
+
+
+def give_up(job):
+    """Too heavy to read here: leave the Aadhaar to a person, like any unsure case."""
+    body = {"result": "unsure", "note": "The agent could not read these photos (they stopped it). A person checks.",
+            "message": "", "fileIds": job["fileIds"], "card": {"source": "none"}}
+    try:
+        out = call("POST", f"/v1/agent/kyc/{job['farmerId']}", body)
+        print(f"{job['code']}: {out.get('result')} (photos stopped the agent)", flush=True)
+    except urllib.error.HTTPError as e:
+        print(f"{job['code']}: API said {e.code}", flush=True)
+
 
 def check(job):
     photos = [call("GET", f"/v1/agent/files/{fid}", raw=True) for fid in job["fileIds"]]
@@ -62,6 +105,7 @@ def check(job):
 
 def main():
     print(f"KYC agent: {API}, scope {SCOPE}, {len(kyc.KEYS)} UIDAI certificate(s)", flush=True)
+    crashes = load_crashes()
     while True:
         try:
             jobs = call("GET", f"/v1/agent/kyc/queue?scope={SCOPE}&limit=50").get("jobs") or []
@@ -71,12 +115,23 @@ def main():
             continue
         todo = [j for j in jobs if failed.get((j["farmerId"], tuple(j["fileIds"])), 0) < 3]
         for job in todo:
+            key = job_key(job)
+            if crashes.get(key, 0) >= CRASH_LIMIT:
+                give_up(job)
+                continue
             try:
+                with open(CURRENT, "w") as f:
+                    f.write(key)
                 check(job)
             except Exception:
                 traceback.print_exc()
                 k = (job["farmerId"], tuple(job["fileIds"]))
                 failed[k] = failed.get(k, 0) + 1
+            finally:
+                try:
+                    os.remove(CURRENT)
+                except OSError:
+                    pass
         if not todo:
             time.sleep(IDLE)
 

@@ -29,7 +29,8 @@ object PhotoProcessing {
     const val SHARPNESS_MIN = 60.0
     private const val MAX_SIDE = 2048
 
-    fun process(raw: File, out: File, location: Location?, now: Long = System.currentTimeMillis()): ProcessedPhoto {
+    /** [stamp] false: no location/time band (test-mode gallery photos have no location to stamp). */
+    fun process(raw: File, out: File, location: Location?, now: Long = System.currentTimeMillis(), stamp: Boolean = true): ProcessedPhoto {
         val exif = ExifInterface(raw.absolutePath)
         val rotation = exif.rotationDegrees
         val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
@@ -46,7 +47,7 @@ object PhotoProcessing {
         if (!bmp.isMutable) bmp = bmp.copy(Bitmap.Config.ARGB_8888, true)
 
         val sharp = sharpness(bmp)
-        stamp(bmp, location, now)
+        if (stamp) stamp(bmp, location, now)
         FileOutputStream(out).use { bmp.compress(Bitmap.CompressFormat.JPEG, 88, it) }
         bmp.recycle()
         raw.delete()
