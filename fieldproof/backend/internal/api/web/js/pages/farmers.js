@@ -136,14 +136,6 @@ export default async function farmersPage({ el, app, query, navigate }) {
     const c = counts?.stages?.[st.key || 'all'];
     const n = (v) => (c ? html` <em>${fmtInt(v)}</em>` : '');
     return html`
-      <div class="fr"><span class="gl">${st.key ? `${st.label} status` : 'Status'}</span><div class="chips">
-        <div class="seg stseg" role="radiogroup" aria-label="Status">
-          <button class="${!f.show ? 'on' : ''}" data-show="" role="radio" aria-checked="${f.show ? 'false' : 'true'}">All${n(c?.total)}</button>
-          <button class="${f.show === 'approved' ? 'on ok' : ''}" data-show="approved" role="radio" aria-checked="${f.show === 'approved' ? 'true' : 'false'}">${st.ok}${n(c?.approved)}</button>
-          <button class="${f.show === st.notKey ? 'on not' : ''}" data-show="${st.notKey}" role="radio" aria-checked="${f.show === st.notKey ? 'true' : 'false'}">${st.not}${n(c ? c.total - c.approved : 0)}</button>
-        </div>
-        <span class="muted sthelp">${st.help}</span>
-      </div></div>
       <div class="fr"><span class="gl">Location</span><div class="chips">
         ${showState ? chip({ id: 'state', label: 'State', icon: icon.flag, value: f.state, options: o.states.map((s) => ({ value: s, label: s })), placeholder: 'All' }) : ''}
         ${chip({ id: 'district', label: 'District', icon: icon.pin, value: f.district, options: o.districts.map((d) => ({ value: d, label: d })), placeholder: 'All' })}
@@ -151,6 +143,14 @@ export default async function farmersPage({ el, app, query, navigate }) {
         ${chip({ id: 'village', label: 'Village', icon: icon.home, value: f.village, options: o.villages.map((v) => ({ value: v.id, label: v.name })), placeholder: f.block ? 'All' : 'Pick a block', disabled: !f.block, title: f.block ? '' : 'Choose a block first' })}
         ${me.role !== 'ngo' ? chip({ id: 'ngo', label: 'NGO', icon: icon.users, value: f.ngo, options: o.ngos.map((x) => ({ value: x.id, label: x.name })), placeholder: 'All' }) : ''}
         ${chip({ id: 'surveyor', label: 'Surveyor', icon: icon.user, value: f.surveyor, options: o.surveyors.map((x) => ({ value: x.id, label: x.name })), placeholder: 'All' })}
+      </div></div>
+      <div class="fr"><span class="gl">${st.key ? `${st.label} status` : 'Status'}</span><div class="chips">
+        <div class="seg stseg" role="radiogroup" aria-label="Status">
+          <button class="${!f.show ? 'on' : ''}" data-show="" role="radio" aria-checked="${f.show ? 'false' : 'true'}">All${n(c?.total)}</button>
+          <button class="${f.show === 'approved' ? 'on ok' : ''}" data-show="approved" role="radio" aria-checked="${f.show === 'approved' ? 'true' : 'false'}">${st.ok}${n(c?.approved)}</button>
+          <button class="${f.show === st.notKey ? 'on not' : ''}" data-show="${st.notKey}" role="radio" aria-checked="${f.show === st.notKey ? 'true' : 'false'}">${st.not}${n(c ? c.total - c.approved : 0)}</button>
+        </div>
+        <span class="muted sthelp">${st.help}</span>
       </div></div>
       <div class="ff">
         <span id="count"><b>…</b> farmers match</span>
