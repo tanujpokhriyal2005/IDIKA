@@ -59,9 +59,9 @@ def test_v1_text_with_qr_bonus():
     unsigned = kyc.Card(source="secure_qr", signature_ok=False, name="K Murugan")
     d = ocr.decide_text(job, {"tesseract": lines}, unsigned)
     assert d.result == "approved" and "UIDAI" not in d.note  # a bad signature is just no bonus
-    d = ocr.decide_text({**job, "district": "Erode"}, {"tesseract": lines}, None)
-    assert d.result == "rejected" and "Salem" in d.note, d.note  # the address was read: another district
-    assert ocr.decide_text({**job, "state": "Karnataka"}, {"tesseract": lines}, None).result == "rejected"
+    # V1 checks the name only: another district or state does not matter.
+    assert ocr.decide_text({**job, "district": "Erode"}, {"tesseract": lines}, None).result == "approved"
+    assert ocr.decide_text({**job, "state": "Karnataka"}, {"tesseract": lines}, None).result == "approved"
     assert ocr.decide_text({**job, "name": "Murgan K"}, {"tesseract": lines}, None).result == "unsure"
     assert ocr.decide_text(job, {"tesseract": [], "rapid": []}, None).result == "unsure"
     # One engine is enough when the other misses.
@@ -69,7 +69,7 @@ def test_v1_text_with_qr_bonus():
     # A readable, different name: rejected.
     d = ocr.decide_text({**job, "name": "Ravi Kumar"}, {"tesseract": lines}, None)
     assert d.result == "rejected" and "different person" in d.note
-    # Only what was read can reject: no address photo means a person checks, not a rejection.
-    front = lines[:5]
-    d = ocr.decide_text(job, {"tesseract": front}, None)
-    assert d.result == "unsure" and "district" in d.note, d.note
+    # No address photo: the name alone decides.
+    assert ocr.decide_text(job, {"tesseract": lines[:5]}, None).result == "approved"
+    # No name line readable: a person checks.
+    assert ocr.decide_text(job, {"tesseract": ["DOB: 01/01/1970", "MALE"]}, None).result == "unsure"

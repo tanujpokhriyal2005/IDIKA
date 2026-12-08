@@ -121,7 +121,7 @@ export default async function reviewPage(ctx) {
     const differs = (a, b) => a && b && a.trim().toLowerCase() !== b.trim().toLowerCase();
     const kycFacts = k ? html`<div><span>Name in the app</span>${f.fullName}</div>
         <div><span>${k.method === 'text' ? 'Name printed on the Aadhaar' : 'Name on the Aadhaar'}</span>${k.name ? html`<b style="${differs(k.name, f.fullName) ? 'color:var(--amber-text)' : ''}">${k.name}</b>` : '—'}</div>
-        <div><span>Address on the Aadhaar</span>${[k.place, k.district, k.state].filter(Boolean).join(', ') || '—'}${k.district && differs(k.district, f.village.district) ? html` <span class="muted">(app: ${f.village.district})</span>` : ''}</div>
+        <div><span>Address on the Aadhaar${k.method === 'text' ? ' (not checked)' : ''}</span>${[k.place, k.district, k.state].filter(Boolean).join(', ') || '—'}${k.method !== 'text' && k.district && differs(k.district, f.village.district) ? html` <span class="muted">(app: ${f.village.district})</span>` : ''}</div>
         ${k.method === 'text'
     ? html`<div><span>How the agent checked</span>Printed details on the card (V1)</div>
         <div><span>UIDAI signature (bonus)</span>${k.signatureOk ? html`<b style="color:var(--green)">✓ Signed QR of this farmer</b>${k.last4 ? ` · XXXX XXXX ${k.last4}` : ''}` : html`<span class="muted">No signed QR of this farmer (not needed)</span>`}</div>`
