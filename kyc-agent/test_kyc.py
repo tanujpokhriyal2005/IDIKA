@@ -54,15 +54,22 @@ def test_v1_text_with_qr_bonus():
     d = ocr.decide_text(job, {"tesseract": lines}, same)
     assert d.result == "approved" and "UIDAI-signed QR" in d.note and d.card.last4 == "4821"
     other = kyc.Card(source="secure_qr", signature_ok=True, name="Selvi P")
-    assert ocr.decide_text(job, {"tesseract": lines}, other).result == "unsure"  # someone else's signed QR
+    d = ocr.decide_text(job, {"tesseract": lines}, other)
+    assert d.result == "rejected" and d.message  # someone else's signed QR
     unsigned = kyc.Card(source="secure_qr", signature_ok=False, name="K Murugan")
     d = ocr.decide_text(job, {"tesseract": lines}, unsigned)
     assert d.result == "approved" and "UIDAI" not in d.note  # a bad signature is just no bonus
     d = ocr.decide_text({**job, "district": "Erode"}, {"tesseract": lines}, None)
-    assert d.result == "unsure" and "district" in d.note
+    assert d.result == "rejected" and "Salem" in d.note, d.note  # the address was read: another district
+    assert ocr.decide_text({**job, "state": "Karnataka"}, {"tesseract": lines}, None).result == "rejected"
     assert ocr.decide_text({**job, "name": "Murgan K"}, {"tesseract": lines}, None).result == "unsure"
     assert ocr.decide_text(job, {"tesseract": [], "rapid": []}, None).result == "unsure"
     # One engine is enough when the other misses.
     assert ocr.decide_text(job, {"tesseract": ["DOB: 01/01/1970"], "rapid": lines}, None).result == "approved"
-    # Never a rejection from printed text.
-    assert ocr.decide_text({**job, "name": "Ravi Kumar"}, {"tesseract": lines}, None).result == "unsure"
+    # A readable, different name: rejected.
+    d = ocr.decide_text({**job, "name": "Ravi Kumar"}, {"tesseract": lines}, None)
+    assert d.result == "rejected" and "different person" in d.note
+    # Only what was read can reject: no address photo means a person checks, not a rejection.
+    front = lines[:5]
+    d = ocr.decide_text(job, {"tesseract": front}, None)
+    assert d.result == "unsure" and "district" in d.note, d.note

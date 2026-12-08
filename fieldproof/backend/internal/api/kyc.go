@@ -163,9 +163,10 @@ func (s *Server) handleKYCDecision(w http.ResponseWriter, r *http.Request) {
 	case c.Last4 != "" && !last4Re.MatchString(c.Last4):
 		writeErr(w, 400, "bad_last4", "card.last4 must be 4 digits") // never the full number
 		return
-	case in.Result == "rejected" && !(c.Source == "secure_qr" && c.SignatureOK):
-		// A rejection sends the surveyor back: only what UIDAI signed is trusted for that.
-		writeErr(w, 400, "not_verified", "reject only from a QR code with a valid UIDAI signature")
+	case in.Result == "rejected" && in.Method != "text" && !(c.Source == "secure_qr" && c.SignatureOK):
+		// In QR mode only what UIDAI signed is trusted to send the surveyor back. In text
+		// mode (V1) the agent rejects when the printed name or address clearly differs.
+		writeErr(w, 400, "not_verified", "reject only from a QR code with a valid UIDAI signature, or with method text")
 		return
 	case in.Result == "approved" && in.Method != "text" && !(c.Source == "secure_qr" && c.SignatureOK):
 		writeErr(w, 400, "not_verified", "approve only from a QR code with a valid UIDAI signature, or with method text")

@@ -382,9 +382,18 @@ def read_all(photos: list[bytes], engines=ENGINES):
     return out
 
 
+REJECT_MESSAGE = ("The name or address on this Aadhaar does not match the farmer's details in the app. Check the "
+                  "farmer's name, district and state, or take the Aadhaar photos again of this farmer's own card "
+                  "(front and back).")
+
+
 def decide_text(job: dict, texts: dict, qr):
-    """V1: the printed name, district and state decide; a UIDAI-signed QR of the
-    same person is a bonus. Never rejects (a misread must not send a farmer back)."""
+    """V1: the printed name, district and state decide (the manager's rule):
+    - they match: approved; a UIDAI-signed QR of the same person is a bonus, not needed;
+    - the name or the address was read and clearly does not match (or a signed QR is
+      another person's): rejected, with a message to the surveyor;
+    - nothing readable, no address photo, or a small spelling slip: a person checks.
+    Only what was actually read can reject, so a blurry photo never sends a farmer back."""
     import kyc
     name_kind, printed = "", ""
     district = state = False
@@ -411,12 +420,20 @@ def decide_text(job: dict, texts: dict, qr):
                     birth=qr.birth if signed_same else "", last4=qr.last4 if signed_same else "")
     bonus = " · UIDAI-signed QR ✓" if signed_same else ""
 
-    if signed_other:
-        return kyc.Decision("unsure", "A UIDAI-signed QR on these photos is of another person: the photos may be of "
-                            "someone else's card · a person checks", card=card)
     missing = [w for w, ok in (("name", name_kind == "same"), ("district", district), ("state", state)) if not ok]
-    if not missing:
+    if not missing and not signed_other:
         return kyc.Decision("approved", f"Printed name, district and state match{bonus}", card=card)
+    # Clear mismatches, from what was actually read.
+    why = []
+    if signed_other:
+        why.append("a UIDAI-signed QR on the photos is of another person")
+    if not name_kind and printed and kyc.name_match(job.get("name", ""), printed)[0] == "different":
+        why.append("the printed name is a different person's")
+    if ex_state and (not district or not state):
+        where = ", ".join(x for x in (ex_district, ex_state) if x)
+        why.append(f"the address on the card is in {where}, not {job.get('district', '')}, {job.get('state', '')}".rstrip(", "))
+    if why:
+        return kyc.Decision("rejected", "Does not match: " + "; ".join(why), message=REJECT_MESSAGE, card=card)
     if name_kind == "close" and missing == ["name"]:
         return kyc.Decision("unsure", f"Probable match: the printed name differs a little{bonus} · a person checks", card=card)
     if not any(texts.values()):
