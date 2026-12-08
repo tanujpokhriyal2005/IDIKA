@@ -13,10 +13,29 @@ function agentLine(seenAt) {
     : html`<span class="lc-dot"></span>The land check agent is not running${seenAt ? html` (last seen ${ago(seenAt)})` : ''}. Uploaded checks wait until it starts.`;
 }
 
+// Minutes since the agent last moved forward on a running check (0 if it just did).
+const STALL_MIN = 10;
+const idleMin = (c) => (c.status === 'running' && c.lastProgressAt ? Math.floor((Date.now() - new Date(c.lastProgressAt).getTime()) / 60000) : 0);
+
+// The parcels checked so far open as a report while the rest are still being checked.
+const partialLink = (c) => (c.parcelsDone > 0
+  ? html` <a class="linkbtn small" href="/v1/dash/land-checks/${c.id}/report" target="_blank" rel="noopener">See the ${c.parcelsDone} checked parcel${c.parcelsDone === 1 ? '' : 's'}</a>`
+  : '');
+
 // While the agent works: a bar from 0 to 100 %, parcels done, and a rough time left
-// worked out from how fast it has gone so far.
+// worked out from how fast it has gone so far. When nothing has moved for a while it
+// says so instead of guessing a time left.
 function progressBar(c) {
   const p = Math.max(1, Math.min(99, c.progress || 1));
+  const idle = idleMin(c);
+  if (idle >= STALL_MIN) {
+    return html`<div class="lc-prog">
+    <div class="lc-prog-row"><span class="pill p-pending">No progress for ${idle} min</span>
+      <div class="lc-bar stalled" role="progressbar" aria-valuenow="${p}" aria-valuemin="0" aria-valuemax="100" aria-label="Checking"><span style="width:${p}%"></span></div>
+      <b class="lc-pct">${p}%</b></div>
+    <div class="muted small">${c.parcelsDone} of ${c.parcels} parcels done · the agent restarts itself when it stays stuck and continues, or press Restart.${partialLink(c)}</div>
+    ${c.note ? html`<div class="lc-note">${c.note}</div>` : ''}</div>`;
+  }
   const secs = (Date.now() - new Date(c.startedAt).getTime()) / 1000;
   let left = '';
   if (p >= 5 && secs > 30) {
@@ -27,7 +46,8 @@ function progressBar(c) {
     <div class="lc-prog-row"><span class="pill p-new">Checking…</span>
       <div class="lc-bar" role="progressbar" aria-valuenow="${p}" aria-valuemin="0" aria-valuemax="100" aria-label="Checking"><span style="width:${p}%"></span></div>
       <b class="lc-pct">${p}%</b></div>
-    <div class="muted small">${p}% completed · ${c.parcelsDone} of ${c.parcels} parcels done${left}</div></div>`;
+    <div class="muted small">${p}% completed · ${c.parcelsDone} of ${c.parcels} parcels done${left}${partialLink(c)}</div>
+    ${c.note ? html`<div class="lc-note">${c.note}</div>` : ''}</div>`;
 }
 
 function result(c) {
@@ -38,10 +58,10 @@ function result(c) {
       <a class="btn sm" href="/v1/dash/land-checks/${c.id}/report?download=1" download>Download</a></div>`;
   }
   if (c.status === 'running') return progressBar(c);
-  if (c.status === 'stopped') return html`<span class="pill p-off">Stopped</span> <span class="muted small">This check was stopped before it finished.</span>`;
-  if (c.status === 'paused') return html`<span class="pill p-pending">Paused</span> <span class="muted small">Resume starts the check again from the beginning.</span>`;
-  if (c.status === 'failed') return html`<span class="pill p-rejected">Failed</span> <span class="muted small">${c.error || 'Something went wrong. Try uploading again.'}</span>`;
-  return html`<span class="pill p-off">Waiting</span> <span class="muted small">${c.inLine > 1 ? `${c.inLine - 1} ahead in line` : 'next in line'}</span>`;
+  if (c.status === 'stopped') return html`<span class="pill p-off">Stopped</span> <span class="muted small">This check was stopped before it finished.${partialLink(c)}</span>`;
+  if (c.status === 'paused') return html`<span class="pill p-pending">Paused</span> <span class="muted small">${c.parcelsDone} of ${c.parcels} done · Resume continues where it stopped.${partialLink(c)}</span>`;
+  if (c.status === 'failed') return html`<span class="pill p-rejected">Failed</span> <span class="muted small">${c.error || 'Something went wrong. Try uploading again.'}${partialLink(c)}</span>`;
+  return html`<span class="pill p-off">Waiting</span> <span class="muted small">${c.inLine > 1 ? `${c.inLine - 1} ahead in line` : 'next in line'}${c.parcelsDone ? ` · ${c.parcelsDone} of ${c.parcels} already done` : ''}${partialLink(c)}</span>`;
 }
 
 // Pause / resume / delete, for the uploader or an admin.
@@ -50,10 +70,12 @@ function actions(c) {
   const b = (act, label, title, cls = '') => html`<button class="lc-act ${cls}" data-act="${act}" data-id="${c.id}" data-name="${c.name}" title="${title}" aria-label="${title}">${raw(label)}</button>`;
   const pause = '<svg viewBox="0 0 16 16" width="14" height="14"><rect x="3" y="2" width="3.5" height="12" rx="1"/><rect x="9.5" y="2" width="3.5" height="12" rx="1"/></svg>';
   const play = '<svg viewBox="0 0 16 16" width="14" height="14"><path d="M4 2.5v11a1 1 0 0 0 1.5.85l9-5.5a1 1 0 0 0 0-1.7l-9-5.5A1 1 0 0 0 4 2.5z"/></svg>';
+  const again = '<svg viewBox="0 0 16 16" width="14" height="14"><path d="M8 2.5a5.5 5.5 0 1 1-5.2 3.7l1.4.5A4 4 0 1 0 8 4v2L4.5 3.25 8 .5z"/></svg>';
   const bin = '<svg viewBox="0 0 16 16" width="14" height="14"><path d="M6 1.5h4a1 1 0 0 1 1 1V3h3v1.5H2V3h3v-.5a1 1 0 0 1 1-1zM3.5 5.5h9l-.7 8.1a1.5 1.5 0 0 1-1.5 1.4H5.7a1.5 1.5 0 0 1-1.5-1.4z"/></svg>';
   return html`<div class="lc-acts">
+    ${idleMin(c) >= STALL_MIN ? b('restart', again, 'Restart: continues from the parcels already checked', 'again') : ''}
     ${c.status === 'queued' || c.status === 'running' ? b('pause', pause, 'Pause this check') : ''}
-    ${['paused', 'stopped', 'failed'].includes(c.status) ? b('resume', play, 'Resume (starts again from the beginning)', 'play') : ''}
+    ${['paused', 'stopped', 'failed'].includes(c.status) ? b('resume', play, 'Resume (continues where it stopped)', 'play') : ''}
     ${b('delete', bin, 'Delete this check', 'del')}</div>`;
 }
 
@@ -171,7 +193,8 @@ export default async function landCheckPage({ el }) {
     try {
       if (act === 'delete') await api(`/v1/dash/land-checks/${id}`, { method: 'DELETE' });
       else await api(`/v1/dash/land-checks/${id}/${act}`, { method: 'POST' });
-      toast({ pause: 'Paused.', resume: 'Back in line: the check starts again from the beginning.', delete: 'Deleted.' }[act]);
+      toast({ pause: 'Paused. Checked parcels are kept.', resume: 'Back in line: the check continues where it stopped.',
+        restart: 'Restarting: the check continues from the parcels already checked.', delete: 'Deleted.' }[act]);
     } catch (err) {
       toast(err.message, true);
     }

@@ -41,6 +41,7 @@ func (s *Server) dashRoutes() {
 	m.HandleFunc("GET /v1/dash/land-checks/{id}/report", s.dash(s.handleDashLandCheckReport))
 	m.HandleFunc("POST /v1/dash/land-checks/{id}/pause", s.dash(s.handleDashLandCheckAction("pause")))
 	m.HandleFunc("POST /v1/dash/land-checks/{id}/resume", s.dash(s.handleDashLandCheckAction("resume")))
+	m.HandleFunc("POST /v1/dash/land-checks/{id}/restart", s.dash(s.handleDashLandCheckAction("restart")))
 	m.HandleFunc("DELETE /v1/dash/land-checks/{id}", s.dash(s.handleDashLandCheckAction("delete")))
 
 	m.HandleFunc("GET /v1/dash/ngos", s.dash(s.handleDashNGOs))

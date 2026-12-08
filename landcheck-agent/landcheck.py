@@ -80,6 +80,25 @@ if os.environ.get("EE_KEY_FILE"):
     ee.Initialize(ee.ServiceAccountCredentials(None, key_file=os.environ["EE_KEY_FILE"]), project=PROJECT)
 else:
     ee.Initialize(project=PROJECT)
+# Without a limit a request whose reply never comes waits forever (batch 5,
+# 2026-12-08: stuck 80 min on one parcel). A request that runs out of time
+# raises a "deadline" error, which _retry tries again.
+ee.data.setDeadline(240_000)
+
+
+def restricted_mode():
+    """True when Earth Engine says this project used up its free (noncommercial) compute
+    quota: it then runs only a few requests at a time, and a check that sends many side
+    by side stalls in Earth Engine's queue (batch 5, 2026-12-08). Asked with one tiny
+    request; Earth Engine answers it with the quota status."""
+    import warnings
+    with warnings.catch_warnings(record=True) as seen:
+        warnings.simplefilter("always")
+        try:
+            ee.Number(1).getInfo()
+        except Exception:
+            return False
+    return any("restricted mode" in str(w.message) for w in seen)
 S2 = ee.ImageCollection("COPERNICUS/S2_HARMONIZED")
 CS = ee.ImageCollection("GOOGLE/CLOUD_SCORE_PLUS/V1/S2_HARMONIZED")
 S1 = ee.ImageCollection("COPERNICUS/S1_GRD")
@@ -758,12 +777,27 @@ class Fatal(Exception):
     """Earth Engine refuses every request (sign-in, permission or project problem)."""
 
 
-def _retry(fn, stopped, tries=5):
+# A parcel (or a group of light parcels fetched together) gets this long with Earth
+# Engine; past it, it is reported as "A person checks" and the check moves on.
+PARCEL_BUDGET = 12 * 60
+
+
+class TooLong(Exception):
+    """The time budget for this parcel or group is spent."""
+
+    def __str__(self):
+        return f"Earth Engine took longer than {PARCEL_BUDGET // 60} minutes"
+
+
+def _retry(fn, stopped, tries=5, until=None):
     """Runs fn, waiting and retrying when Earth Engine is busy or the network drops.
-    Raises TooHeavy when the request itself is too big, Fatal when nothing can work."""
+    Raises TooHeavy when the request itself is too big, Fatal when nothing can work,
+    TooLong once the time budget (until, a time.time()) is spent."""
     for attempt in range(tries):
         if stopped():
             raise _Abort()
+        if until and time.time() > until:
+            raise TooLong()
         try:
             return fn()
         except Exception as e:
@@ -777,6 +811,8 @@ def _retry(fn, stopped, tries=5):
             for _ in range(min(60, 5 * 2 ** attempt)):  # wait, but notice a stop
                 if stopped():
                     raise _Abort()
+                if until and time.time() > until:
+                    raise TooLong()
                 time.sleep(1)
 
 
@@ -849,12 +885,17 @@ def photo(geom, y, vis, fr, path, stopped):
         f.write(data)
 
 
-def check(path, outdir, title=None, progress=None):
+def check(path, outdir, title=None, progress=None, saved=None, on_parcel=None, on_slow=None):
     """Checks every parcel in a KML (file or folder) and writes report.html to outdir.
     progress, if given, is called as parcels move along with a dict: units done and in
     all, parcels done and started. It may raise to stop the check; check() then raises
     that same error. A parcel that can't be checked (a broken boundary, or Earth Engine
-    failing on it) is reported as "A person checks" with the reason; the rest go on."""
+    failing on it, or taking too long) is reported as "A person checks" with the
+    reason; the rest go on.
+    saved: {parcel index: {"name", "verdict", "card"}} already checked earlier (a
+    restart): they are not checked again. on_parcel(index, name, verdict, card) is
+    called as each parcel is done, with its part of the report. on_slow() is called when
+    Earth Engine is in restricted mode and the check runs one request at a time."""
     import threading
     from concurrent.futures import ThreadPoolExecutor, as_completed
     os.makedirs(outdir, exist_ok=True)
@@ -867,10 +908,23 @@ def check(path, outdir, title=None, progress=None):
     parcels = list(read_parcels(path))
     if not parcels:
         raise ValueError("No parcels found in the KML: it needs at least one polygon inside a Placemark.")
+    # Earth Engine in restricted mode takes only a few requests at a time: one at a
+    # time, with more time per parcel, still moves; many side by side stall.
+    slow = restricted_mode()
+    if slow:
+        print("Earth Engine: the free compute quota is used up (restricted mode): checking one request at a time", flush=True)
+        if on_slow:
+            on_slow()
+    workers, photo_workers = (1, 1) if slow else (WORKERS, PHOTO_WORKERS)
+    budget = PARCEL_BUDGET * (2 if slow else 1)
     lock = threading.Lock()
     state = {"units": 0, "total": len(parcels) * UNITS_PER_PARCEL, "done": 0, "started": 0, "parcels": len(parcels)}
     stop = []  # the error progress() raised, once the check is stopped
     results = [None] * len(parcels)
+    saved = {i: v for i, v in (saved or {}).items() if 0 <= i < len(parcels) and v.get("card")}
+    for i, v in saved.items():
+        results[i] = {"name": parcels[i][0], "src": parcels[i][1], "verdict": v["verdict"], "card_html": v["card"], "saved": True}
+    state.update(units=len(saved) * UNITS_PER_PARCEL, done=len(saved), started=len(saved))
 
     def stopped():
         """True once the check was paused or deleted. Asks progress() itself, so a stop is
@@ -911,48 +965,61 @@ def check(path, outdir, title=None, progress=None):
                 "reasons": [("review", f"could not be checked automatically: {why}")], "confidence": 0,
                 "area": 0, "centre": [sum(xs) / len(xs), sum(ys) / len(ys)], "pics": {}}
 
+    def finished(i):
+        """Hands one parcel's part of the report to on_parcel as soon as it is done."""
+        d = results[i]
+        try:
+            d["card_html"] = card_html(d, outdir, last_year)
+            if on_parcel:
+                on_parcel(i, d["name"], d["verdict"], d["card_html"])
+        except Exception as e:  # saving early is a help, never a reason to stop
+            print(f"  saving {d.get('name')}: {e!r}", flush=True)
+
     def give_up(i, why):
         results[i] = failed(i, why)
+        finished(i)
         tick(UNITS_PER_PARCEL - given.get(i, 0), done=1, i=i)
 
-    def fetch_years(geom, maps, yrs, fr):
+    def fetch_years(geom, maps, yrs, fr, until=None):
         """One parcel's numbers for the given years (and, with fr, the parcel-wide part and
         what the pictures need). Splits into smaller requests if this one is too heavy."""
         try:
-            return _retry(lambda: parcel_dict(geom, maps, calib, yrs, fr).getInfo(), stopped)
+            return _retry(lambda: parcel_dict(geom, maps, calib, yrs, fr).getInfo(), stopped, until=until)
         except TooHeavy:
-            return fetch_split(geom, maps, yrs, fr)
+            return fetch_split(geom, maps, yrs, fr, until)
 
-    def fetch_split(geom, maps, yrs, fr):
+    def fetch_split(geom, maps, yrs, fr, until=None):
         """The same numbers as one request would give, from several smaller ones: first the
         parcel-wide part and pictures on their own, then the years in halves."""
         if fr is not None:
             if not yrs:
                 raise ParcelError("Earth Engine ran out of memory on this parcel")
-            a = fetch_years(geom, maps, [], fr)
-            a["years"] = fetch_years(geom, maps, yrs, None)["years"]
+            a = fetch_years(geom, maps, [], fr, until)
+            a["years"] = fetch_years(geom, maps, yrs, None, until)["years"]
             return a
         if len(yrs) <= 1:
             raise ParcelError("Earth Engine ran out of memory on this parcel")
         h = len(yrs) // 2
-        return {"years": fetch_years(geom, maps, yrs[:h], None)["years"] + fetch_years(geom, maps, yrs[h:], None)["years"]}
+        return {"years": fetch_years(geom, maps, yrs[:h], None, until)["years"] + fetch_years(geom, maps, yrs[h:], None, until)["years"]}
 
-    def fetch_group(items):
+    def fetch_group(items, until):
         """{parcel index: numbers or the error} for a group, in one request when it fits."""
         try:
-            got = _retry(lambda: ee.List([parcel_dict(g, m, calib, years, fr) for _, g, m, fr in items]).getInfo(), stopped)
+            got = _retry(lambda: ee.List([parcel_dict(g, m, calib, years, fr) for _, g, m, fr in items]).getInfo(), stopped, until=until)
             return {i: r for (i, _, _, _), r in zip(items, got)}
         except Fatal:
             raise
+        except TooLong as e:  # the budget is spent: these parcels go to a person
+            return {i: e for i, _, _, _ in items}
         except Exception as e:
             if len(items) > 1:  # one heavy or broken parcel: split the group to find it
                 h = len(items) // 2
-                return {**fetch_group(items[:h]), **fetch_group(items[h:])}
+                return {**fetch_group(items[:h], until), **fetch_group(items[h:], until)}
             i, g, m, fr = items[0]
             if not isinstance(e, TooHeavy):
                 return {i: e}
             try:
-                return {i: fetch_split(g, m, years, fr)}
+                return {i: fetch_split(g, m, years, fr, until)}
             except Fatal:
                 raise
             except Exception as e2:
@@ -960,11 +1027,12 @@ def check(path, outdir, title=None, progress=None):
 
     def fetch_heavy(item):
         """A parcel with too many images for one request: the parcel-wide part and its years
-        in two-year pieces, all side by side."""
+        in two-year pieces, all side by side, within the parcel's time budget."""
         _, g, m, fr = item
+        until = time.time() + budget
         pieces = [[], *[years[k:k + HEAVY_YEARS] for k in range(0, len(years), HEAVY_YEARS)]]
-        with ThreadPoolExecutor(len(pieces)) as ex:
-            jobs = [ex.submit(fetch_years, g, m, yrs, fr if n == 0 else None) for n, yrs in enumerate(pieces)]
+        with ThreadPoolExecutor(1 if slow else len(pieces)) as ex:
+            jobs = [ex.submit(fetch_years, g, m, yrs, fr if n == 0 else None, until) for n, yrs in enumerate(pieces)]
             parts = [j.result() for j in jobs]
         out = parts[0]
         out["years"] = [row for part in parts[1:] for row in part["years"]]
@@ -975,7 +1043,7 @@ def check(path, outdir, title=None, progress=None):
         y = last_year - 1
         try:
             n = _retry(lambda: ee.List([S2.filterBounds(g).filterDate(f"{y}-01-01", f"{last_year}-01-01").size()
-                                        for _, g, _, _ in items]).getInfo(), stopped)
+                                        for _, g, _, _ in items]).getInfo(), stopped, until=time.time() + 5 * 60)
             return {it[0]: c for it, c in zip(items, n)}
         except Fatal:
             raise
@@ -983,7 +1051,7 @@ def check(path, outdir, title=None, progress=None):
             print(f"  image count failed, checking the group as usual: {e}", flush=True)
             return {}
 
-    photo_pool = ThreadPoolExecutor(PHOTO_WORKERS)
+    photo_pool = ThreadPoolExecutor(photo_workers)
 
     def start(i, geom, fr, r):
         """Decision and land-cover pictures for one parcel whose numbers arrived; its photos
@@ -1019,6 +1087,7 @@ def check(path, outdir, title=None, progress=None):
                 print(f"  photo of {d['name']}: {e}", flush=True)
             tick(1, i=i)
         results[i] = d
+        finished(i)
         tick(done=1, i=i)
 
     def run_group(idx):
@@ -1036,7 +1105,7 @@ def check(path, outdir, title=None, progress=None):
         counts = image_counts(items)
         heavy = {i for i, _, _, _ in items if counts.get(i, 0) > HEAVY_IMAGES}
         light = [it for it in items if it[0] not in heavy]
-        got = fetch_group(light) if light else {}
+        got = fetch_group(light, time.time() + budget) if light else {}
         for it in items:
             if it[0] in heavy:
                 print(f"  {parcels[it[0]][0]}: {counts[it[0]]} images a year (overlapping tiles), "
@@ -1065,9 +1134,10 @@ def check(path, outdir, title=None, progress=None):
         for i, d, jobs in started:
             collect(i, d, jobs)
 
-    groups = [list(range(k, min(k + GROUP, len(parcels)))) for k in range(0, len(parcels), GROUP)]
-    print(f"Checking {len(parcels)} parcel(s) in {len(groups)} group(s)...", flush=True)
-    pool = ThreadPoolExecutor(WORKERS)
+    todo = [i for i in range(len(parcels)) if i not in saved]
+    groups = [todo[k:k + GROUP] for k in range(0, len(todo), GROUP)]
+    print(f"Checking {len(todo)} parcel(s) in {len(groups)} group(s)" + (f", {len(saved)} already done" if saved else "") + "...", flush=True)
+    pool = ThreadPoolExecutor(workers)
     try:
         for f in as_completed([pool.submit(run_group, g) for g in groups]):
             f.result()
@@ -1087,6 +1157,9 @@ def check(path, outdir, title=None, progress=None):
         raise RuntimeError(f"Earth Engine failed on every parcel: {str(ee_errors[0])[:300]}")
     for d in results:
         print(f"\n== {d['name']}  ({d['src']})")
+        if d.get("saved"):
+            print(f"   VERDICT: {d['verdict']}  (checked before the restart)")
+            continue
         if d.get("error"):
             print(f"   VERDICT: {d['verdict']}  ({d['reasons'][0][1]})")
             continue
@@ -1100,7 +1173,8 @@ def check(path, outdir, title=None, progress=None):
               f"   VERDICT: {d['verdict']}  (model certainty {d['confidence']:.0%})")
         for _, why in d["reasons"]:
             print("    -", why)
-    json.dump(results, open(os.path.join(outdir, "results.json"), "w"), indent=1, default=str)
+    json.dump([{k: v for k, v in d.items() if k != "card_html"} for d in results],
+              open(os.path.join(outdir, "results.json"), "w"), indent=1, default=str)
     report(results, outdir, last_year, title)
     print("\nReport:", os.path.join(outdir, "report.html"))
     return results
@@ -1156,47 +1230,47 @@ def kml_link(d):
             f'download KML (opens in Google Earth)</a>')
 
 
-def report(results, outdir, last_year, title=None):
+COLOUR = {"Approve": "ok", "A person checks": "review", "Flag": "flag"}
+
+
+def card_html(d, outdir, last_year):
+    """One parcel's part of the report, pictures inside (so it can be saved on its own)."""
     import base64
-    colour = {"Approve": "ok", "A person checks": "review", "Flag": "flag"}
-    cards = []
-    for d in results:
-        lat, lng = d["centre"][1], d["centre"][0]
-        reasons = "".join(f"<li>{html.escape(w)}</li>" for _, w in d["reasons"])
-        maps_link = (f'<a href="https://www.google.com/maps?q={lat:.6f},{lng:.6f}&amp;t=k&amp;z=18" target="_blank">'
-                     f'open in Google Maps (pin at the parcel centre)</a>' + kml_link(d))
-        if d.get("error"):
-            cards.append(f"""
+    lat, lng = d["centre"][1], d["centre"][0]
+    reasons = "".join(f"<li>{html.escape(w)}</li>" for _, w in d["reasons"])
+    maps_link = (f'<a href="https://www.google.com/maps?q={lat:.6f},{lng:.6f}&amp;t=k&amp;z=18" target="_blank">'
+                 f'open in Google Maps (pin at the parcel centre)</a>' + kml_link(d))
+    if d.get("error"):
+        return f"""
 <section class="card">
   <header><h2>{html.escape(d['name'])}</h2><span class="badge review">{d['verdict']}</span></header>
   <p class="meta">{html.escape(d['src'])} · {maps_link}</p>
   <ul class="reasons">{reasons}</ul>
-</section>""")
-            continue
-        d["trees"] = {int(k): v for k, v in d["trees"].items()}
-        d["built"] = {int(k): v for k, v in d["built"].items()}
-        wet = {int(k): v for k, v in d.get("wet", {}).items()}
-        # Each source side by side, so a person can see where they agree.
-        def col(key):
-            return {int(k): v for k, v in (d.get(key) or {}).items()}
-        agent_t, dw_t, green = col("model_trees") or d["trees"], col("dw_trees"), col("dry_green")
-        cell = lambda v: "–" if v is None else str(round(v))
-        rows = "".join(f"<tr><td>{y}</td><td>{cell(agent_t.get(y))}</td><td>{cell(dw_t.get(y))}</td>"
-                       f"<td>{cell(green.get(y))}</td><td>{wet.get(y, 0):.0%}</td></tr>" for y in sorted(d["trees"]))
-        meta = d.get("meta_trees")
-        # Pictures go inside the page, so the one file can be shared.
-        p = {}
-        for k, f in d["pics"].items():
-            with open(os.path.join(outdir, f), "rb") as fh:
-                p[k] = "data:image/png;base64," + base64.b64encode(fh.read()).decode()
+</section>"""
+    trees = {int(k): v for k, v in d["trees"].items()}
+    wet = {int(k): v for k, v in d.get("wet", {}).items()}
 
-        def fig(key, caption):
-            if key in p:
-                return f'<figure><img src="{p[key]}"><figcaption>{caption}</figcaption></figure>'
-            return f'<figure><div class="nopic">Picture not available</div><figcaption>{caption}</figcaption></figure>'
-        cards.append(f"""
+    # Each source side by side, so a person can see where they agree.
+    def col(key):
+        return {int(k): v for k, v in (d.get(key) or {}).items()}
+    agent_t, dw_t, green = col("model_trees") or trees, col("dw_trees"), col("dry_green")
+    cell = lambda v: "–" if v is None else str(round(v))  # noqa: E731
+    rows = "".join(f"<tr><td>{y}</td><td>{cell(agent_t.get(y))}</td><td>{cell(dw_t.get(y))}</td>"
+                   f"<td>{cell(green.get(y))}</td><td>{wet.get(y, 0):.0%}</td></tr>" for y in sorted(trees))
+    meta = d.get("meta_trees")
+    # Pictures go inside the page, so the one file can be shared.
+    p = {}
+    for k, f in d["pics"].items():
+        with open(os.path.join(outdir, f), "rb") as fh:
+            p[k] = "data:image/png;base64," + base64.b64encode(fh.read()).decode()
+
+    def fig(key, caption):
+        if key in p:
+            return f'<figure><img src="{p[key]}"><figcaption>{caption}</figcaption></figure>'
+        return f'<figure><div class="nopic">Picture not available</div><figcaption>{caption}</figcaption></figure>'
+    return f"""
 <section class="card">
-  <header><h2>{html.escape(d['name'])}</h2><span class="badge {colour[d['verdict']]}">{d['verdict']}</span></header>
+  <header><h2>{html.escape(d['name'])}</h2><span class="badge {COLOUR[d['verdict']]}">{d['verdict']}</span></header>
   <p class="meta">{round(d['area'])} m² ({d['area'] / 4046.86:.2f} acres) · {html.escape(d['src'])} ·
      {maps_link} ·     {(str(len(d['evidence'])) + " independent sources agree") if d.get('evidence') else ("model certainty " + format(d['confidence'], '.0%'))}</p>
   <p class="land"><b>Land type now ({d['land_now']['year']} so far):</b> {html.escape(land_text(d['land_now']))}<br>
@@ -1208,12 +1282,22 @@ def report(results, outdir, last_year, title=None):
     {fig('map_' + str(FIRST_YEAR), f'What the agent sees, {FIRST_YEAR}')}
     {fig('map_' + str(last_year), f'What the agent sees, {last_year}')}
   </div>
-  <div class="numbers">{chart(d['trees'], d['area'])}
+  <div class="numbers">{chart(trees, d['area'])}
     <table><tr><th>Year</th><th>Trees m² (agent)</th><th>Trees m² (Dynamic World)</th><th>Green in dry season m²</th><th>Under water</th></tr>{rows}</table></div>
   <p class="meta">{"Meta 1 m tree map (about 2019): " + str(round(meta)) + " m² · " if meta is not None else ""}Global Forest Watch loss since 2017: {round(d['gfw'])} m² · tree cover {round(d['base'])} m² in {FIRST_YEAR}–{FIRST_YEAR + 2}, best recent year {round(d['now'])} m²</p>
-</section>""")
+</section>"""
+
+
+def summary_html(verdicts):
+    return " · ".join(f'<span class="badge {COLOUR[v]}">{n} {v}</span>' for v in ("Flag", "A person checks", "Approve")
+                      if (n := sum(1 for x in verdicts if x == v)))
+
+
+def page_shell(title, parcels, last_year):
+    """The report page around the parcels: <!--SUMMARY--> and <!--CARDS--> are filled in
+    (by report() at the end, or by the dashboard while the check is still running)."""
     legend = "".join(f'<span><i style="background:#{c}"></i>{n}</span>' for n, c in zip(CLASSES, PALETTE))
-    page = f"""<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+    return f"""<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>{html.escape(title or "Land check")} · report</title><style>
 body{{font:14px/1.45 system-ui,sans-serif;margin:0;background:#f6f6f3;color:#1d1d1b}}
 main{{max-width:900px;margin:0 auto;padding:16px}} h1{{font-size:20px}} h2{{font-size:16px;margin:0}}
@@ -1221,6 +1305,8 @@ main{{max-width:900px;margin:0 auto;padding:16px}} h1{{font-size:20px}} h2{{font
 header{{display:flex;justify-content:space-between;align-items:center;gap:8px}}
 .badge{{padding:3px 10px;border-radius:99px;font-weight:600}} .ok{{background:#e3f4e4;color:#1d6b2c}}
 .review{{background:#fdf1d6;color:#8a5a00}} .flag{{background:#fbe3e1;color:#a3261c}}
+.checking{{background:#f1ecff;color:#5b3fd6}} .card.wait{{border-style:dashed;background:#fbfbf9}}
+.note{{background:#f1ecff;color:#3b2a8f;border-radius:8px;padding:8px 12px}}
 .meta{{color:#666}} .grid{{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:8px}}
 figure{{margin:0}} img{{width:100%;border-radius:6px;image-rendering:auto}} .nopic{{aspect-ratio:1;display:grid;place-items:center;background:#eee;border-radius:6px;color:#888}} figcaption{{font-size:12px;color:#666}}
 .numbers{{display:flex;flex-wrap:wrap;gap:16px;align-items:flex-start;margin-top:12px}}
@@ -1228,12 +1314,19 @@ figure{{margin:0}} img{{width:100%;border-radius:6px;image-rendering:auto}} .nop
 td,th{{border-bottom:1px solid #eee;padding:2px 10px;text-align:right}}
 .legend span{{margin-right:12px;white-space:nowrap}} .legend i{{display:inline-block;width:10px;height:10px;margin-right:4px;border-radius:2px}}
 </style></head><body><main>
-<h1>{html.escape(title or "Land check")} · {len(results)} parcel(s) · {datetime.date.today():%d %b %Y}</h1>
-<p>{" · ".join(f'<span class="badge {colour[v]}">{n} {v}</span>' for v in ("Flag", "A person checks", "Approve") if (n := sum(1 for d in results if d["verdict"] == v)))}</p>
+<h1>{html.escape(title or "Land check")} · {parcels} parcel(s) · {datetime.date.today():%d %b %Y}</h1>
+<p><!--SUMMARY--></p>
 <p class="meta">Test version: the model learned from global land maps, not yet from our own farms, and its thresholds are not calibrated. Yellow line = the parcel. {last_year} is the year to date.</p>
 <p class="legend">{legend}</p>
-{''.join(cards)}
+<!--CARDS-->
 </main></body></html>"""
+
+
+def report(results, outdir, last_year, title=None):
+    cards = [d.get("card_html") or card_html(d, outdir, last_year) for d in results]
+    page = (page_shell(title, len(results), last_year)
+            .replace("<!--SUMMARY-->", summary_html([d["verdict"] for d in results]), 1)
+            .replace("<!--CARDS-->", "".join(cards), 1))
     open(os.path.join(outdir, "report.html"), "w", encoding="utf-8").write(page)
 
 

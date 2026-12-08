@@ -30,6 +30,7 @@ type DocState struct {
 
 // KYCFacts: what the KYC agent read from the Aadhaar's signed QR code.
 type KYCFacts struct {
+	Method      string    `json:"method"` // qr | text (printed details; a signed QR is a bonus)
 	Source      string    `json:"source"`
 	SignatureOK bool      `json:"signatureOk"`
 	Name        string    `json:"name"`
@@ -248,8 +249,8 @@ func (s *Server) dashFarmerDetail(ctx context.Context, id string) (*DashFarmerDe
 	}
 
 	var k KYCFacts
-	err = s.db.QueryRow(ctx, `SELECT source, signature_ok, name_on_card, district_on_card, place_on_card, state_on_card, last4, name_score, result, note, checked_at
-		FROM farmer_kyc WHERE farmer_id=$1`, id).Scan(&k.Source, &k.SignatureOK, &k.Name, &k.District, &k.Place, &k.State, &k.Last4, &k.NameScore, &k.Result, &k.Note, &k.CheckedAt)
+	err = s.db.QueryRow(ctx, `SELECT method, source, signature_ok, name_on_card, district_on_card, place_on_card, state_on_card, last4, name_score, result, note, checked_at
+		FROM farmer_kyc WHERE farmer_id=$1`, id).Scan(&k.Method, &k.Source, &k.SignatureOK, &k.Name, &k.District, &k.Place, &k.State, &k.Last4, &k.NameScore, &k.Result, &k.Note, &k.CheckedAt)
 	if err == nil {
 		d.KYC = &k
 	} else if !errors.Is(err, pgx.ErrNoRows) {

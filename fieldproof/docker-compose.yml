@@ -44,6 +44,7 @@ services:
       API_URL: http://api:8081
       KYC_SCOPE: test
       KYC_IDLE_SECONDS: "5"
+      KYC_MODE: ${KYC_MODE:-text}  # text: V1 printed details (signed QR = bonus) | qr: the signed QR decides
     restart: unless-stopped
 
 volumes:

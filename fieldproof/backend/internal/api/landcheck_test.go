@@ -130,6 +130,35 @@ func TestLandCheck(t *testing.T) {
 	if got := meera.landChecks(); got[0].Status != "running" || got[0].Progress != 43 || got[0].Done != 1 || got[0].StartedAt == nil {
 		t.Fatalf("progress: %+v", got[0])
 	}
+	// While it runs, the report shows the parcels checked so far and marks the rest.
+	if _, err := db.Exec(ctx, `UPDATE land_checks SET shell='<html><p><!--SUMMARY--></p><!--CARDS--></html>', last_progress_at=now() WHERE id=$1`, meeras.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(ctx, `INSERT INTO land_check_parcels (check_id, idx, name, verdict, card) VALUES
+		($1, 0, 'Plot A', 'Approve', '<section>card of Plot A</section>'), ($1, 1, 'Plot <B>', NULL, NULL)`, meeras.ID); err != nil {
+		t.Fatal(err)
+	}
+	resp, body = meera.raw("/v1/dash/land-checks/" + meeras.ID + "/report")
+	if resp.StatusCode != 200 || !strings.Contains(body, "card of Plot A") || !strings.Contains(body, "Plot &lt;B&gt;") ||
+		!strings.Contains(body, "Agent is checking") || !strings.Contains(body, "1 of 2 parcels checked") || !strings.Contains(body, "1 Approve") {
+		t.Fatalf("partial report: %d %q", resp.StatusCode, body)
+	}
+	if got := meera.landChecks(); got[0].LastProgressAt == nil {
+		t.Fatalf("last progress not shown: %+v", got[0])
+	}
+	// Restart: a running check goes back in line, keeping what was done.
+	if s := meera.do("POST", "/v1/dash/land-checks/"+meeras.ID+"/restart", nil, nil); s != 200 {
+		t.Fatalf("restart: %d", s)
+	}
+	if got := meera.landChecks(); got[0].Status != "queued" || got[0].Done != 1 {
+		t.Fatalf("after restart: %+v", got[0])
+	}
+	if s := meera.do("POST", "/v1/dash/land-checks/"+meeras.ID+"/restart", nil, nil); s != 409 {
+		t.Fatalf("restart a queued check: %d", s)
+	}
+	if _, err := db.Exec(ctx, `UPDATE land_checks SET status='running', started_at=now() WHERE id=$1`, meeras.ID); err != nil {
+		t.Fatal(err)
+	}
 	// Pause, resume and delete: the uploader or an admin, and only from a state where it makes sense.
 	if got := meera.landChecks(); !got[0].CanManage {
 		t.Fatalf("uploader can't manage own check: %+v", got[0])
@@ -146,8 +175,12 @@ func TestLandCheck(t *testing.T) {
 	if s := meera.do("POST", "/v1/dash/land-checks/"+meeras.ID+"/resume", nil, nil); s != 200 {
 		t.Fatalf("resume: %d", s)
 	}
-	if got := meera.landChecks(); got[0].Status != "queued" || got[0].Progress != 0 || got[0].StartedAt != nil {
+	// Resume continues: what was already checked stays done.
+	if got := meera.landChecks(); got[0].Status != "queued" || got[0].Done != 1 || got[0].StartedAt != nil {
 		t.Fatalf("after resume: %+v", got[0])
+	}
+	if resp, body := meera.raw("/v1/dash/land-checks/" + meeras.ID + "/report"); resp.StatusCode != 200 || !strings.Contains(body, "Not checked yet") {
+		t.Fatalf("paused partial report: %d", resp.StatusCode)
 	}
 	if s := meera.do("POST", "/v1/dash/land-checks/"+mine.ID+"/pause", nil, nil); s != 404 {
 		t.Fatalf("another state's check: %d", s)

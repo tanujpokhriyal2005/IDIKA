@@ -120,9 +120,12 @@ export default async function reviewPage(ctx) {
     const QR = { secure_qr: k?.signatureOk ? 'UIDAI-signed, checked' : 'Signature did not check out', old_qr: 'Old QR code, not signed', none: 'Could not be read' };
     const differs = (a, b) => a && b && a.trim().toLowerCase() !== b.trim().toLowerCase();
     const kycFacts = k ? html`<div><span>Name in the app</span>${f.fullName}</div>
-        <div><span>Name on the Aadhaar</span>${k.name ? html`<b style="${differs(k.name, f.fullName) ? 'color:var(--amber-text)' : ''}">${k.name}</b>` : '—'}</div>
+        <div><span>${k.method === 'text' ? 'Name printed on the Aadhaar' : 'Name on the Aadhaar'}</span>${k.name ? html`<b style="${differs(k.name, f.fullName) ? 'color:var(--amber-text)' : ''}">${k.name}</b>` : '—'}</div>
         <div><span>Address on the Aadhaar</span>${[k.place, k.district, k.state].filter(Boolean).join(', ') || '—'}${k.district && differs(k.district, f.village.district) ? html` <span class="muted">(app: ${f.village.district})</span>` : ''}</div>
-        <div><span>Aadhaar QR code</span>${QR[k.source] || k.source}${k.last4 ? ` · XXXX XXXX ${k.last4}` : ''}</div>` : '';
+        ${k.method === 'text'
+    ? html`<div><span>How the agent checked</span>Printed details on the card (V1)</div>
+        <div><span>UIDAI signature (bonus)</span>${k.signatureOk ? html`<b style="color:var(--green)">✓ Signed QR of this farmer</b>${k.last4 ? ` · XXXX XXXX ${k.last4}` : ''}` : html`<span class="muted">No signed QR of this farmer (not needed)</span>`}</div>`
+    : html`<div><span>Aadhaar QR code</span>${QR[k.source] || k.source}${k.last4 ? ` · XXXX XXXX ${k.last4}` : ''}</div>`}` : '';
     return html`<div class="card doc" id="doc-aadhaar"><div>
       <h3>Aadhaar card ${pill(f.docs.aadhaar.status)}</h3>
       <div class="shots">${shot(fr, 'Front')}${shot(bk, 'Back')}</div>

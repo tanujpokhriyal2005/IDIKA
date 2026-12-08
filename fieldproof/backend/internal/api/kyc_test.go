@@ -204,6 +204,13 @@ func TestTestFarmersAndKYCAgent(t *testing.T) {
 			t.Fatalf("%s: %d", name, s)
 		}
 	}
+	// V1 (method text) may approve from the printed details, but never reject without a signed QR.
+	if s := agentDo(t, agent.URL, "POST", "/v1/agent/kyc/"+fid, map[string]any{"result": "rejected", "method": "text", "message": "x", "fileIds": job.FileIDs, "card": map[string]any{"source": "none"}}, nil); s != 400 {
+		t.Fatalf("text reject without signed QR: %d", s)
+	}
+	if s := agentDo(t, agent.URL, "POST", "/v1/agent/kyc/"+fid, map[string]any{"result": "approved", "method": "magic", "fileIds": job.FileIDs, "card": card}, nil); s != 400 {
+		t.Fatalf("bad method: %d", s)
+	}
 	if s := agentDo(t, agent.URL, "POST", "/v1/agent/kyc/"+fid, map[string]any{"result": "approved", "fileIds": job.FileIDs[:1], "card": card}, nil); s != 409 {
 		t.Fatalf("old photos accepted: %d", s)
 	}

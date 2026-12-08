@@ -3,9 +3,12 @@ package api
 import (
 	"archive/zip"
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/xml"
 	"errors"
+	"fmt"
+	"html"
 	"io"
 	"net/http"
 	"path"
@@ -48,8 +51,12 @@ type LandCheckRow struct {
 	StartedAt  *time.Time     `json:"startedAt"`
 	FinishedAt *time.Time     `json:"finishedAt"`
 	InLine     int            `json:"inLine,omitempty"` // place in the queue while waiting
-	CanManage  bool           `json:"canManage"`        // may pause, resume or delete it
-	creatorID  string
+	// LastProgressAt: when the agent last moved forward on it; the dashboard warns
+	// when this stops changing while the check is running.
+	LastProgressAt *time.Time `json:"lastProgressAt"`
+	Note           string     `json:"note,omitempty"` // why a running check is slow
+	CanManage      bool       `json:"canManage"` // may pause, resume or delete it
+	creatorID      string
 }
 
 // canManageLandCheck: the person who uploaded a check, or an admin, may pause,
@@ -72,12 +79,13 @@ func scopeLandChecks(u *DashUser, q *qb) {
 
 const landCheckCols = `lc.id, lc.name, lc.file_name, lc.parcels, lc.status, lc.progress, lc.parcels_done, lc.error, coalesce(lc.summary, '{}'::jsonb),
 	u.full_name, lc.created_at, lc.started_at, lc.finished_at, lc.created_by,
-	CASE WHEN lc.status = 'queued' THEN (SELECT count(*) FROM land_checks w WHERE w.status = 'queued' AND w.created_at <= lc.created_at) ELSE 0 END`
+	CASE WHEN lc.status = 'queued' THEN (SELECT count(*) FROM land_checks w WHERE w.status = 'queued' AND w.created_at <= lc.created_at) ELSE 0 END,
+	lc.last_progress_at, lc.note`
 
 func scanLandCheck(row pgx.Row) (LandCheckRow, error) {
 	var c LandCheckRow
 	err := row.Scan(&c.ID, &c.Name, &c.FileName, &c.Parcels, &c.Status, &c.Progress, &c.Done, &c.Error, &c.Summary,
-		&c.CreatedBy, &c.CreatedAt, &c.StartedAt, &c.FinishedAt, &c.creatorID, &c.InLine)
+		&c.CreatedBy, &c.CreatedAt, &c.StartedAt, &c.FinishedAt, &c.creatorID, &c.InLine, &c.LastProgressAt, &c.Note)
 	return c, err
 }
 
@@ -206,10 +214,15 @@ func (s *Server) handleDashLandCheckAction(action string) http.HandlerFunc {
 		case action == "pause" && (status == "queued" || status == "running"):
 			sql = `UPDATE land_checks SET status = 'paused' WHERE id = $1`
 		case action == "resume" && (status == "paused" || status == "stopped" || status == "failed"):
-			sql = `UPDATE land_checks SET status = 'queued', error = '', progress = 0, parcels_done = 0,
-				started_at = NULL, finished_at = NULL, report = NULL, summary = NULL WHERE id = $1`
+			// Parcels already checked are kept: the agent continues with the rest.
+			sql = `UPDATE land_checks SET status = 'queued', error = '', started_at = NULL, finished_at = NULL,
+				report = NULL, summary = NULL WHERE id = $1`
+		case action == "restart" && status == "running":
+			// Back in line; the agent lets go of it (its watchdog restarts the agent if a
+			// request is hanging) and continues from the parcels already saved.
+			sql = `UPDATE land_checks SET status = 'queued', started_at = NULL WHERE id = $1`
 		default:
-			writeErr(w, 409, "bad_state", "This check can't be "+map[string]string{"pause": "paused", "resume": "resumed"}[action]+" now.")
+			writeErr(w, 409, "bad_state", "This check can't be "+map[string]string{"pause": "paused", "resume": "resumed", "restart": "restarted"}[action]+" now.")
 			return
 		}
 		if _, err := s.db.Exec(r.Context(), sql, id); err != nil {
@@ -228,10 +241,10 @@ func (s *Server) handleDashLandCheckReport(w http.ResponseWriter, r *http.Reques
 	q := &qb{}
 	q.and("lc.id::text = ?", r.PathValue("id"))
 	scopeLandChecks(u, q)
-	var name, status string
-	var report *string
-	err := s.db.QueryRow(r.Context(), `SELECT lc.name, lc.status, lc.report FROM land_checks lc WHERE `+q.where(), q.args...).
-		Scan(&name, &status, &report)
+	var id, name, status string
+	var report, shell *string
+	err := s.db.QueryRow(r.Context(), `SELECT lc.id, lc.name, lc.status, lc.report, lc.shell FROM land_checks lc WHERE `+q.where(), q.args...).
+		Scan(&id, &name, &status, &report, &shell)
 	if errors.Is(err, pgx.ErrNoRows) {
 		writeErr(w, 404, "not_found", "No such check.")
 		return
@@ -239,7 +252,19 @@ func (s *Server) handleDashLandCheckReport(w http.ResponseWriter, r *http.Reques
 		writeErr(w, 500, "db", err.Error())
 		return
 	}
-	if status != "done" || report == nil {
+	page := ""
+	if status == "done" && report != nil {
+		page = *report
+	} else if shell != nil {
+		// Not finished: the parcels checked so far, and the rest marked as being checked.
+		p, err := s.partialLandReport(r.Context(), id, status, *shell)
+		if err != nil {
+			writeErr(w, 500, "db", err.Error())
+			return
+		}
+		page = p
+	}
+	if page == "" {
 		writeErr(w, 409, "not_ready", "The report isn't ready yet.")
 		return
 	}
@@ -252,7 +277,56 @@ func (s *Server) handleDashLandCheckReport(w http.ResponseWriter, r *http.Reques
 		disp = "attachment"
 	}
 	w.Header().Set("Content-Disposition", disp+`; filename="`+safeFileName(name)+`.html"`)
-	io.WriteString(w, *report)
+	io.WriteString(w, page)
+}
+
+// partialLandReport fills the report page (shell, made by the agent) with the parcels
+// checked so far; the others show that the agent is still checking them.
+func (s *Server) partialLandReport(ctx context.Context, id, status, shell string) (string, error) {
+	rows, err := s.db.Query(ctx, `SELECT name, coalesce(verdict, ''), coalesce(card, '') FROM land_check_parcels WHERE check_id = $1 ORDER BY idx`, id)
+	if err != nil {
+		return "", err
+	}
+	defer rows.Close()
+	badge := map[string]string{"Flag": "flag", "A person checks": "review", "Approve": "ok"}
+	count := map[string]int{}
+	var cards strings.Builder
+	done, total := 0, 0
+	for rows.Next() {
+		var name, verdict, card string
+		if err := rows.Scan(&name, &verdict, &card); err != nil {
+			return "", err
+		}
+		total++
+		if card != "" {
+			done++
+			count[verdict]++
+			cards.WriteString(card)
+			continue
+		}
+		wait := "Agent is checking…"
+		if status != "running" {
+			wait = "Not checked yet"
+		}
+		fmt.Fprintf(&cards, `<section class="card wait"><header><h2>%s</h2><span class="badge checking">%s</span></header></section>`,
+			html.EscapeString(name), wait)
+	}
+	if err := rows.Err(); err != nil {
+		return "", err
+	}
+	var sum []string
+	for _, v := range []string{"Flag", "A person checks", "Approve"} {
+		if count[v] > 0 {
+			sum = append(sum, fmt.Sprintf(`<span class="badge %s">%d %s</span>`, badge[v], count[v], v))
+		}
+	}
+	state := map[string]string{"running": "still checking the rest", "queued": "waiting to continue", "paused": "paused"}[status]
+	if state == "" {
+		state = "not finished"
+	}
+	note := fmt.Sprintf(`</p><p class="note">%d of %d parcels checked so far · %s. This page shows the results so far; open it again for more.`, done, total, state)
+	page := strings.Replace(shell, "<!--SUMMARY-->", strings.Join(sum, " · ")+note, 1)
+	return strings.Replace(page, "<!--CARDS-->", cards.String(), 1), nil
 }
 
 // countKMLPolygons counts the parcels (Polygon elements) in a KML document.

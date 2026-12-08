@@ -41,3 +41,28 @@ def test_place_is_district_and_state():
     assert kyc.decide({**job, "state": ""}, card).result == "approved"  # no state in the app: district decides
     assert kyc.decide(job, kyc.Card(source="secure_qr", signature_ok=True, name="K Murugan", district="Salem")).result == "approved"
     assert kyc.decide({**job, "state": "NCT of Delhi", "district": "Salem"}, kyc.Card(source="secure_qr", signature_ok=True, name="K Murugan", district="Salem", state="Delhi")).result == "approved"
+
+
+def test_v1_text_with_qr_bonus():
+    import ocr
+    lines = ["Government of India", "Murugan K", "Father: Kannan", "DOB: 01/01/1970", "MALE",
+             "Address: S/O Kannan, 12 Main Street, Omalur, DIST: Salem, Tamil Nadu - 636455"]
+    job = {"name": "Murugan K", "district": "Salem", "state": "Tamil Nadu"}
+    d = ocr.decide_text(job, {"tesseract": lines, "rapid": []}, None)
+    assert d.result == "approved" and "UIDAI" not in d.note, d.note  # no QR: still approved, no bonus
+    same = kyc.Card(source="secure_qr", signature_ok=True, name="K Murugan", last4="4821", birth="01-01-1970")
+    d = ocr.decide_text(job, {"tesseract": lines}, same)
+    assert d.result == "approved" and "UIDAI-signed QR" in d.note and d.card.last4 == "4821"
+    other = kyc.Card(source="secure_qr", signature_ok=True, name="Selvi P")
+    assert ocr.decide_text(job, {"tesseract": lines}, other).result == "unsure"  # someone else's signed QR
+    unsigned = kyc.Card(source="secure_qr", signature_ok=False, name="K Murugan")
+    d = ocr.decide_text(job, {"tesseract": lines}, unsigned)
+    assert d.result == "approved" and "UIDAI" not in d.note  # a bad signature is just no bonus
+    d = ocr.decide_text({**job, "district": "Erode"}, {"tesseract": lines}, None)
+    assert d.result == "unsure" and "district" in d.note
+    assert ocr.decide_text({**job, "name": "Murgan K"}, {"tesseract": lines}, None).result == "unsure"
+    assert ocr.decide_text(job, {"tesseract": [], "rapid": []}, None).result == "unsure"
+    # One engine is enough when the other misses.
+    assert ocr.decide_text(job, {"tesseract": ["DOB: 01/01/1970"], "rapid": lines}, None).result == "approved"
+    # Never a rejection from printed text.
+    assert ocr.decide_text({**job, "name": "Ravi Kumar"}, {"tesseract": lines}, None).result == "unsure"

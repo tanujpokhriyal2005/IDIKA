@@ -20,6 +20,9 @@ import kyc
 API = os.environ.get("API_URL", "http://api:8081").rstrip("/")
 SCOPE = "all" if os.environ.get("KYC_SCOPE", "test") == "all" else "test"
 IDLE = int(os.environ.get("KYC_IDLE_SECONDS", "30"))
+# qr: the UIDAI-signed QR decides (the first version). text (V1): the printed
+# name, district and state decide; a signed QR of the same person is a bonus.
+MODE = "text" if os.environ.get("KYC_MODE", "qr") == "text" else "qr"
 
 
 def call(method, path, body=None, raw=False):
@@ -79,15 +82,22 @@ def give_up(job):
 def check(job):
     photos = [call("GET", f"/v1/agent/files/{fid}", raw=True) for fid in job["fileIds"]]
     try:
-        card = kyc.read_card(photos)
-        d = kyc.decide(job, card)
+        if MODE == "text":
+            import ocr
+            try:
+                qr = kyc.read_card(photos)  # only for the bonus
+            except Exception:
+                qr = None
+            d = ocr.decide_text(job, ocr.read_all(photos), qr)
+        else:
+            d = kyc.decide(job, kyc.read_card(photos))
     except Exception:
         traceback.print_exc()
         card = kyc.Card(problem="The agent could not read the photos")
         d = kyc.Decision("unsure", card.problem, card=card)
     c = d.card
     body = {
-        "result": d.result, "note": d.note, "message": d.message, "fileIds": job["fileIds"],
+        "result": d.result, "method": MODE, "note": d.note, "message": d.message, "fileIds": job["fileIds"],
         "card": {"source": c.source, "signatureOk": c.signature_ok, "name": c.name, "district": c.district,
                  "place": c.place, "state": c.state, "birth": c.birth, "gender": c.gender, "last4": c.last4,
                  "nameScore": d.score},
@@ -104,7 +114,7 @@ def check(job):
 
 
 def main():
-    print(f"KYC agent: {API}, scope {SCOPE}, {len(kyc.KEYS)} UIDAI certificate(s)", flush=True)
+    print(f"KYC agent: {API}, scope {SCOPE}, mode {MODE}, {len(kyc.KEYS)} UIDAI certificate(s)", flush=True)
     crashes = load_crashes()
     while True:
         try:

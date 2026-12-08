@@ -107,6 +107,7 @@ func (s *Server) handleAgentFile(w http.ResponseWriter, r *http.Request) {
 
 type KYCIn struct {
 	Result  string   `json:"result"`  // approved | rejected | unsure
+	Method  string   `json:"method"`  // qr (default): the signed QR decides | text (V1): the printed details decide, a signed QR is a bonus
 	Note    string   `json:"note"`    // why, for reviewers
 	Message string   `json:"message"` // to the surveyor, when rejected
 	FileIDs []string `json:"fileIds"` // the photos the agent read
@@ -153,15 +154,21 @@ func (s *Server) handleKYCDecision(w http.ResponseWriter, r *http.Request) {
 	case in.Result != "approved" && in.Result != "rejected" && in.Result != "unsure":
 		writeErr(w, 400, "bad_result", "result must be approved, rejected or unsure")
 		return
+	case in.Method != "" && in.Method != "qr" && in.Method != "text":
+		writeErr(w, 400, "bad_method", "method must be qr or text")
+		return
 	case c.Source != "secure_qr" && c.Source != "old_qr" && c.Source != "none":
 		writeErr(w, 400, "bad_source", "card.source must be secure_qr, old_qr or none")
 		return
 	case c.Last4 != "" && !last4Re.MatchString(c.Last4):
 		writeErr(w, 400, "bad_last4", "card.last4 must be 4 digits") // never the full number
 		return
-	case in.Result != "unsure" && !(c.Source == "secure_qr" && c.SignatureOK):
-		// Only what UIDAI signed is trusted enough to decide on.
-		writeErr(w, 400, "not_verified", "approve or reject only from a QR code with a valid UIDAI signature")
+	case in.Result == "rejected" && !(c.Source == "secure_qr" && c.SignatureOK):
+		// A rejection sends the surveyor back: only what UIDAI signed is trusted for that.
+		writeErr(w, 400, "not_verified", "reject only from a QR code with a valid UIDAI signature")
+		return
+	case in.Result == "approved" && in.Method != "text" && !(c.Source == "secure_qr" && c.SignatureOK):
+		writeErr(w, 400, "not_verified", "approve only from a QR code with a valid UIDAI signature, or with method text")
 		return
 	case in.Result == "rejected" && in.Message == "":
 		writeErr(w, 400, "no_message", "a rejection needs a message to the surveyor")
@@ -212,14 +219,17 @@ func (s *Server) handleKYCDecision(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	if in.Method == "" {
+		in.Method = "qr"
+	}
 	if _, err := tx.Exec(ctx, `
-		INSERT INTO farmer_kyc(farmer_id, source, signature_ok, name_on_card, district_on_card, place_on_card, state_on_card, birth, gender, last4, name_score, result, note, file_ids, checked_at)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,now())
+		INSERT INTO farmer_kyc(farmer_id, source, signature_ok, name_on_card, district_on_card, place_on_card, state_on_card, birth, gender, last4, name_score, result, note, file_ids, checked_at, method)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,now(),$15)
 		ON CONFLICT (farmer_id) DO UPDATE SET source=EXCLUDED.source, signature_ok=EXCLUDED.signature_ok, name_on_card=EXCLUDED.name_on_card,
 			district_on_card=EXCLUDED.district_on_card, place_on_card=EXCLUDED.place_on_card, state_on_card=EXCLUDED.state_on_card,
 			birth=EXCLUDED.birth, gender=EXCLUDED.gender, last4=EXCLUDED.last4, name_score=EXCLUDED.name_score, result=EXCLUDED.result,
-			note=EXCLUDED.note, file_ids=EXCLUDED.file_ids, checked_at=now()`,
-		id, c.Source, c.SignatureOK, c.Name, c.District, c.Place, c.State, c.Birth, c.Gender, c.Last4, c.NameScore, in.Result, in.Note, files); err != nil {
+			note=EXCLUDED.note, file_ids=EXCLUDED.file_ids, checked_at=now(), method=EXCLUDED.method`,
+		id, c.Source, c.SignatureOK, c.Name, c.District, c.Place, c.State, c.Birth, c.Gender, c.Last4, c.NameScore, in.Result, in.Note, files, in.Method); err != nil {
 		writeErr(w, 500, "db", err.Error())
 		return
 	}

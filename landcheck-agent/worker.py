@@ -23,15 +23,45 @@ import psycopg
 
 DATABASE_URL = os.environ.get("DATABASE_URL", "postgresql://fieldproof:fieldproof@localhost:5432/fieldproof")
 POLL_SECONDS = 10
+# Watchdog: a check that moves forward for none of this long (no numbers, picture or
+# parcel done) is stuck; the worker then restarts itself (the server's restart policy
+# starts it again) and the check continues from the parcels already saved.
+STALL_SECONDS = int(os.environ.get("LC_STALL_SECONDS", 20 * 60))
+# A check paused, deleted or restarted on the dashboard that the worker still hasn't let
+# go of after this long (stuck in a request): restart too.
+LET_GO_SECONDS = 2 * 60
+WATCH = {"id": None, "last": 0.0, "off_since": None}  # the check being worked on
+
+
+def moved():
+    WATCH["last"] = time.time()
+
+
+def restart(why):
+    print(f"watchdog: {why}; restarting the worker (the check continues from its saved parcels)", flush=True)
+    os._exit(3)
 
 
 def heartbeat(stop):
-    """Tells the dashboard the agent is running, every 30 seconds, even mid-check."""
+    """Tells the dashboard the agent is running, every 30 seconds, even mid-check, and
+    watches that the check under way still moves forward."""
     while not stop.is_set():
         try:
             with psycopg.connect(DATABASE_URL, autocommit=True) as c:
                 c.execute("""INSERT INTO land_check_agent (id, seen_at) VALUES (1, now())
                              ON CONFLICT (id) DO UPDATE SET seen_at = now()""")
+                cid = WATCH["id"]
+                if cid:
+                    stall = WATCH.get("stall") or STALL_SECONDS
+                    if time.time() - WATCH["last"] > stall:
+                        restart(f"no progress for {stall // 60} minutes")
+                    row = c.execute("SELECT status FROM land_checks WHERE id = %s", (cid,)).fetchone()
+                    if not row or row[0] != "running":
+                        WATCH["off_since"] = WATCH["off_since"] or time.time()
+                        if time.time() - WATCH["off_since"] > LET_GO_SECONDS:
+                            restart("the check was paused, deleted or restarted, but a request is still hanging")
+                    else:
+                        WATCH["off_since"] = None
         except Exception as e:  # the next beat tries again
             print("heartbeat:", e, flush=True)
         stop.wait(30)
@@ -39,8 +69,10 @@ def heartbeat(stop):
 
 def claim(conn):
     """Takes the oldest waiting check, if any, and marks it as being checked."""
+    # Parcels saved before a pause or restart stay done.
     return conn.execute("""
-        UPDATE land_checks SET status = 'running', started_at = now(), error = '', progress = 0, parcels_done = 0
+        UPDATE land_checks SET status = 'running', started_at = now(), error = '', note = '', last_progress_at = now(),
+               parcels_done = (SELECT count(*) FROM land_check_parcels p WHERE p.check_id = land_checks.id AND p.card IS NOT NULL)
         WHERE id = (SELECT id FROM land_checks WHERE status = 'queued' ORDER BY created_at
                     FOR UPDATE SKIP LOCKED LIMIT 1)
         RETURNING id, name, file_name, kml, parcels""").fetchone()
@@ -73,6 +105,8 @@ class Progress:
         self.thread = threading.Thread(target=self.loop, daemon=True)
 
     def update(self, state):  # called by the agent from its parcel threads
+        if (state["units"], state["done"]) != (self.state["units"], self.state["done"]):
+            moved()
         self.state = state
         if self.stopped:
             raise CheckStopped()
@@ -89,8 +123,9 @@ class Progress:
         with psycopg.connect(DATABASE_URL, autocommit=True) as c:
             while not self.halt.is_set():
                 pct = max(self.shown, self.percent())
-                row = c.execute("UPDATE land_checks SET progress = %s, parcels_done = %s WHERE id = %s AND status = 'running' RETURNING id",
-                                (pct, self.state["done"], self.id)).fetchone()
+                row = c.execute("""UPDATE land_checks SET progress = %s, parcels_done = %s, last_progress_at = to_timestamp(%s)
+                                   WHERE id = %s AND status = 'running' RETURNING id""",
+                                (pct, self.state["done"], WATCH["last"], self.id)).fetchone()
                 self.shown = pct
                 if not row:  # paused, stopped or deleted on the dashboard
                     self.stopped = True
@@ -98,27 +133,63 @@ class Progress:
 
 
 def run(conn, check_id, name, file_name, kml, parcels):
+    import datetime
     import landcheck  # loads Earth Engine; imported here so a sign-in problem shows on the check
     work = tempfile.mkdtemp(prefix="landcheck-")
+    WATCH.update(id=check_id, off_since=None, stall=None)
+    moved()
     prog = Progress(check_id, parcels)
     prog.thread.start()
+    pc = psycopg.connect(DATABASE_URL, autocommit=True)  # for parcels saved from the agent's threads
+    plock = threading.Lock()
     try:
         src = os.path.join(work, "upload.kml")
         with open(src, "w", encoding="utf-8") as f:
             f.write(kml)
         out = os.path.join(work, "report")
-        results = landcheck.check(src, out, title=name, progress=prog.update)
+        # Every parcel gets a row (shown as "being checked" until its result is in), and
+        # the page around them, so the dashboard can show the report as it fills in.
+        names = [p[0] for p in landcheck.read_parcels(src)]
+        conn.execute("UPDATE land_checks SET shell = %s WHERE id = %s",
+                     (landcheck.page_shell(name, len(names), datetime.date.today().year), check_id))
+        with conn.cursor() as cur:
+            cur.executemany("INSERT INTO land_check_parcels (check_id, idx, name) VALUES (%s, %s, %s) ON CONFLICT DO NOTHING",
+                            [(check_id, i, n) for i, n in enumerate(names)])
+        saved = {i: {"name": n, "verdict": v, "card": c} for i, n, v, c in conn.execute(
+            "SELECT idx, name, verdict, card FROM land_check_parcels WHERE check_id = %s AND card IS NOT NULL", (check_id,))}
+        if saved:
+            print(f"  {len(saved)} parcel(s) already done before, continuing with the rest", flush=True)
+
+        def on_parcel(i, pname, verdict, card):
+            with plock:
+                pc.execute("UPDATE land_check_parcels SET verdict = %s, card = %s, done_at = now() WHERE check_id = %s AND idx = %s",
+                           (verdict, card, check_id, i))
+            moved()
+
+        def on_slow():
+            # One request at a time takes longer per parcel: the watchdog waits longer too.
+            WATCH["stall"] = 3 * STALL_SECONDS
+            with plock:
+                pc.execute("UPDATE land_checks SET note = %s WHERE id = %s",
+                           ("Earth Engine's free monthly compute quota is used up, so it takes only a few requests at a time: "
+                            "this check runs one request at a time and is slower than usual.", check_id))
+
+        results = landcheck.check(src, out, title=name, progress=prog.update, saved=saved, on_parcel=on_parcel, on_slow=on_slow)
         with open(os.path.join(out, "report.html"), encoding="utf-8") as f:
             page = f.read()
         summary = collections.Counter(d["verdict"] for d in results)
         prog.halt.set()
         prog.thread.join()
-        conn.execute("""UPDATE land_checks SET status = 'done', report = %s, summary = %s, finished_at = now(),
+        row = conn.execute("""UPDATE land_checks SET status = 'done', report = %s, summary = %s, finished_at = now(),
                                progress = 100, parcels_done = %s
-                        WHERE id = %s AND status = 'running'""", (page, json.dumps(summary), len(results), check_id))
+                        WHERE id = %s AND status = 'running' RETURNING id""", (page, json.dumps(summary), len(results), check_id)).fetchone()
+        if row:  # the full report has every parcel: the saved ones are no longer needed
+            conn.execute("DELETE FROM land_check_parcels WHERE check_id = %s", (check_id,))
         print(f"done: {name} ({len(results)} parcels) {dict(summary)}", flush=True)
     finally:
         prog.halt.set()
+        WATCH.update(id=None, off_since=None, stall=None)
+        pc.close()
         shutil.rmtree(work, ignore_errors=True)
 
 
