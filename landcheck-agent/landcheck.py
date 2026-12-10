@@ -58,7 +58,13 @@ PALETTE = ["1b7f3b", "f2d64b", "a3b86c", "d7301f", "c9a27e", "2b83ba"]
 
 # Rules (section "The rules" of the approach doc). Not yet calibrated on our farms.
 IGNORE_M2, FLAG_M2, FLAG_SHARE = 300, 1000, 0.20
-SURE = 0.80  # below this the agent asks a person instead of deciding
+SURE = 0.80  # below this the agent asks a person instead of flagging
+# Strict approval (Dec 2026): an Approve must be earned, never the default. A false approval
+# lets a cleared plot through unseen; a false review only costs a person a look.
+# Test runs (local test lab): also run the production rules and show both verdicts.
+COMPARE = os.environ.get("LC_COMPARE") == "1"
+SURE_APPROVE = 0.90  # model certainty needed to approve without a person
+CLEAR_SKY = 0.80     # share of the plot seen cloud-free in every year, needed to approve
 WET_SHARE = 0.25   # under water this share of the time (or more) = water body or river bed
 RADAR_DROP = 0.5   # dB lower radar than in the other years = trees really were felled that year
 STRONG_RADAR = 1.5  # radar drop that counts as a witness for a Flag (year-to-year noise is about 1 dB)
@@ -650,6 +656,7 @@ def decide(r, last_year):
                                 f"{FIRST_YEAR} ({wet_years} of {len(wet)} years wet at least a quarter of the year); "
                                 f"{last_year} so far: under water {wet[last_year]:.0%} of the time"))
 
+    found += strict_checks(r, trees, dwt, early, now, loss, gfw, harvest, found)
     notes = [(l, w) for l, w in found if l == "ok"]
     found = [(l, w) for l, w in found if l != "ok"]
     building_flag = any(l == "flag" and "building" in w for l, w in found)
@@ -661,10 +668,14 @@ def decide(r, last_year):
             found.append(("review", f"confidence only {conf:.0%}, so it is not flagged automatically"))
     elif found:
         verdict = "A person checks"
-    elif conf >= SURE:
-        verdict, found = "Approve", [("ok", "no lasting tree loss and no building inside")]
+    elif conf >= SURE_APPROVE and covered >= CLEAR_SKY:
+        verdict, found = "Approve", [("ok", "no tree loss and no building seen by any source")]
+    elif conf < SURE_APPROVE:
+        verdict, found = "A person checks", [("review", f"nothing found, but confidence only {conf:.0%} "
+                                                        f"(approving needs {SURE_APPROVE:.0%})")]
     else:
-        verdict, found = "A person checks", [("review", f"nothing found, but confidence only {conf:.0%}")]
+        verdict, found = "A person checks", [("review", f"nothing found, but only {covered:.0%} of the plot was seen "
+                                                        f"cloud-free in every year (approving needs {CLEAR_SKY:.0%})")]
     sources = {"model_trees": model_trees, "dw_trees": dwt,
                "dry_green": {y: v.get("dry_green") for y, v in yrs.items()}, "meta_trees": r.get("meta_trees")}
     if building_flag:
@@ -674,6 +685,47 @@ def decide(r, last_year):
     return {**sources, "evidence": evidence, "verdict": verdict, "reasons": found + notes, "confidence": conf, "trees": trees, "built": built,
             "base": base, "now": now, "loss": loss, "drop_year": drop_year, "gfw": gfw, "covered": covered,
             "land": land, "land_now": land_now, "wet": wet, "vh": {y: v.get("vh") for y, v in yrs.items()}}
+
+
+def strict_checks(r, trees, dwt, early, now, loss, gfw, harvest, found):
+    """Strict approval: whatever any one source says could be a clearing goes to a person.
+    Flags still need two witnesses (decide); this only stops quiet approvals. Returns
+    the new (level, reason) items; turns tree-loss notes into reviews in found (in place)."""
+    extra = []
+    meta = r.get("meta_trees") or 0
+    seen = max(meta, max(dwt.values(), default=0))  # trees seen by a source other than the model
+    # Notes ("ok") about tree loss are reviews when another source saw trees on the plot:
+    # loss along the edge, loss seen by the model alone, an unconfirmed drop, a harvest.
+    # Not counted: a harvest whose trees grew back (they are there), and a loss only along the
+    # edge smaller than FLAG_M2 (usually the neighbour's trees over the line).
+    if seen >= IGNORE_M2:
+        for k, (lvl, why) in enumerate(found):
+            edge = re.search(r"fell by (\d+) m.*only along the edge", why)
+            if lvl == "ok" and not why.startswith("trees cut around") and not (edge and int(edge.group(1)) < FLAG_M2):
+                found[k] = ("review", why + f" (other sources saw up to {round(seen)} m² of trees here: a person looks)")
+    # Trees in any one early year: the 2017-19 median ignores a single year, so a clearing
+    # in 2018 after trees in 2017 would pass. Lost since then and still gone: a person looks.
+    early_peak = max(trees[y] for y in early if y in trees)
+    if early_peak - now >= FLAG_M2 and loss < IGNORE_M2:
+        y = max((y for y in early if y in trees), key=lambda y: trees[y])
+        extra.append(("review", f"about {round(early_peak)} m² of trees in {y}, about {round(now)} m² now: "
+                                f"a clearing, or a misread year?"))
+    # Trees that grew after 2019 and are gone now, not grown back, seen by another source too.
+    peak_y = max(trees, key=lambda y: trees[y])
+    if extra:
+        pass  # the early-year check already sends it to a person
+    elif (not harvest and loss < IGNORE_M2 and trees[peak_y] - now >= FLAG_M2 and seen >= IGNORE_M2
+            and max(dwt.get(y) or 0 for y in trees if y >= peak_y) - max(dwt.get(y) or 0 for y in trees if y > peak_y + 1) >= IGNORE_M2):
+        extra.append(("review", f"about {round(trees[peak_y])} m² of trees in {peak_y}, about {round(now)} m² now "
+                                f"(Dynamic World sees the drop too)"))
+    # Global Forest Watch loss of any real size that no other rule explains.
+    if gfw >= IGNORE_M2 and not any(lvl in ("flag", "review") for lvl, _ in found + extra):
+        extra.append(("review", f"Global Forest Watch records {round(gfw)} m² of tree loss here since 2017"))
+    # Any building outline touching the plot, however small.
+    if r.get("bld_n") and not any("building" in w or "structure" in w for _, w in found):
+        extra.append(("review", f"{r['bld_n']} small building outline(s) touching the plot "
+                                f"({round(r.get('bld_m2') or 0)} m² inside): a shed, or the neighbour's?"))
+    return extra
 
 
 def cut_and_regrown(trees, vh, gfw):
@@ -1058,6 +1110,9 @@ def check(path, outdir, title=None, progress=None, saved=None, on_parcel=None, o
         are sent off to download. Returns (result, photo jobs)."""
         name, src, ring = parcels[i]
         d = decide(r, last_year)
+        if COMPARE:  # test runs: what the production rules said, for the side-by-side
+            import rules_v3
+            d["old_verdict"] = rules_v3.decide(r, last_year)["verdict"]
         d.update(name=name, src=src, area=r["area"], centre=r["centre"], ring=ring)
         # The raw numbers, so the rules can be re-run and tested without Earth Engine.
         d["raw"] = {k: v for k, v in r.items() if k not in ("cmap", "vis")}
@@ -1270,7 +1325,7 @@ def card_html(d, outdir, last_year):
         return f'<figure><div class="nopic">Picture not available</div><figcaption>{caption}</figcaption></figure>'
     return f"""
 <section class="card">
-  <header><h2>{html.escape(d['name'])}</h2><span class="badge {COLOUR[d['verdict']]}">{d['verdict']}</span></header>
+  <header><h2>{html.escape(d['name'])}</h2><span><span class="badge {COLOUR[d['verdict']]}">{d['verdict']}</span>{was_html(d)}</span></header>
   <p class="meta">{round(d['area'])} m² ({d['area'] / 4046.86:.2f} acres) · {html.escape(d['src'])} ·
      {maps_link} ·     {(str(len(d['evidence'])) + " independent sources agree") if d.get('evidence') else ("model certainty " + format(d['confidence'], '.0%'))}</p>
   <p class="land"><b>Land type now ({d['land_now']['year']} so far):</b> {html.escape(land_text(d['land_now']))}<br>
@@ -1288,6 +1343,16 @@ def card_html(d, outdir, last_year):
 </section>"""
 
 
+def was_html(d):
+    """Test runs only: the production rules' verdict next to the new one."""
+    old = d.get("old_verdict")
+    if not old:
+        return ""
+    if old == d["verdict"]:
+        return '<span class="was">same as production rules</span>'
+    return f'<span class="was changed">production rules: <b>{old}</b></span>'
+
+
 def summary_html(verdicts):
     return " · ".join(f'<span class="badge {COLOUR[v]}">{n} {v}</span>' for v in ("Flag", "A person checks", "Approve")
                       if (n := sum(1 for x in verdicts if x == v)))
@@ -1303,7 +1368,7 @@ body{{font:14px/1.45 system-ui,sans-serif;margin:0;background:#f6f6f3;color:#1d1
 main{{max-width:900px;margin:0 auto;padding:16px}} h1{{font-size:20px}} h2{{font-size:16px;margin:0}}
 .card{{background:#fff;border:1px solid #ddd;border-radius:10px;padding:16px;margin:16px 0}}
 header{{display:flex;justify-content:space-between;align-items:center;gap:8px}}
-.badge{{padding:3px 10px;border-radius:99px;font-weight:600}} .ok{{background:#e3f4e4;color:#1d6b2c}}
+.badge{{padding:3px 10px;border-radius:99px;font-weight:600}} .was{{margin-left:10px;font-size:13px;color:#666}} .was.changed{{color:#8a5a00;background:#fdf1d6;padding:3px 8px;border-radius:6px}} .ok{{background:#e3f4e4;color:#1d6b2c}}
 .review{{background:#fdf1d6;color:#8a5a00}} .flag{{background:#fbe3e1;color:#a3261c}}
 .checking{{background:#f1ecff;color:#5b3fd6}} .card.wait{{border-style:dashed;background:#fbfbf9}}
 .note{{background:#f1ecff;color:#3b2a8f;border-radius:8px;padding:8px 12px}}

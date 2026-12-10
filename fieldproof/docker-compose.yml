@@ -47,6 +47,26 @@ services:
       KYC_MODE: ${KYC_MODE:-text}  # text: V1 printed details (signed QR = bonus) | qr: the signed QR decides
     restart: unless-stopped
 
+  # Land check TEST LAB (../landcheck-agent), only with: docker compose --profile landcheck up -d
+  # Upload KMLs on http://localhost:8080 -> Land check. Each report shows the new verdict and
+  # what the production rules said; raw numbers go to landcheck-agent/test-runs/ so the rules
+  # can be re-tuned without Earth Engine. Uses the same Earth Engine project (and quota) as prod.
+  landcheck:
+    build: ../landcheck-agent
+    profiles: ["landcheck"]
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql://fieldproof:fieldproof@db:5432/fieldproof
+      EE_KEY_FILE: /run/ee/key.json
+      LC_COMPARE: "1"
+      LC_RAW_DIR: /raw
+    volumes:
+      - ./deploy/secrets/ee-key.json:/run/ee/key.json:ro
+      - ../landcheck-agent/test-runs:/raw
+    restart: unless-stopped
+
 volumes:
   pgdata:
   uploads:

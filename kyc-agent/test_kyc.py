@@ -73,3 +73,14 @@ def test_v1_text_with_qr_bonus():
     assert ocr.decide_text(job, {"tesseract": lines[:5]}, None).result == "approved"
     # No name line readable: a person checks.
     assert ocr.decide_text(job, {"tesseract": ["DOB: 01/01/1970", "MALE"]}, None).result == "unsure"
+    # A label line ("... Information") is never taken as the name, and the name
+    # printed inside a longer line still counts (the 8827man case).
+    letter = ["Government of India", "| Aadhaar + Information :", "Murugan Kannan 12 Main Street Omalur Salem",
+              "DOB: 01/01/1970", "MALE"]
+    assert ocr.decide_text({"name": "Murugan Kannan"}, {"tesseract": letter}, None).result == "approved"
+    assert ocr.decide_text({"name": "Ravi Kumar"}, {"tesseract": ["Aadhaar Information", "DOB: 01/01/1970"]}, None).result == "unsure"
+    # OCR dropped the space between the names (the 4725bor / 4709sub cases).
+    glued = ["Government of India", "MuruganKannan", "S/O: Kannan", "DOB: 01/01/1970"]
+    assert ocr.decide_text({"name": "Murugan Kannan"}, {"tesseract": glued}, None).result == "approved"
+    assert ocr.decide_text({"name": "Kannan Murugan"}, {"tesseract": glued}, None).result == "approved"
+    assert ocr.decide_text({"name": "Murugan Kanan"}, {"tesseract": glued}, None).result != "approved"

@@ -23,6 +23,7 @@ __pycache__/
 
 # Real farm locations and their reports
 kml-tests/
+landcheck-agent/test-runs/
 landcheck-agent/*.txt
 !landcheck-agent/requirements.txt
 

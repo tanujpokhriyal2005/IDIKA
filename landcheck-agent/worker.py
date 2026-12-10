@@ -12,6 +12,7 @@ import collections
 import json
 import math
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -27,6 +28,7 @@ POLL_SECONDS = 10
 # parcel done) is stuck; the worker then restarts itself (the server's restart policy
 # starts it again) and the check continues from the parcels already saved.
 STALL_SECONDS = int(os.environ.get("LC_STALL_SECONDS", 20 * 60))
+RAW_DIR = os.environ.get("LC_RAW_DIR", "")  # test lab only: where to keep each check's raw numbers
 # A check paused, deleted or restarted on the dashboard that the worker still hasn't let
 # go of after this long (stuck in a request): restart too.
 LET_GO_SECONDS = 2 * 60
@@ -177,6 +179,9 @@ def run(conn, check_id, name, file_name, kml, parcels):
         results = landcheck.check(src, out, title=name, progress=prog.update, saved=saved, on_parcel=on_parcel, on_slow=on_slow)
         with open(os.path.join(out, "report.html"), encoding="utf-8") as f:
             page = f.read()
+        if RAW_DIR:  # test lab: keep the raw numbers, so the rules can be re-tuned without Earth Engine
+            safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", name)[:60]
+            shutil.copy(os.path.join(out, "results.json"), os.path.join(RAW_DIR, f"{safe}-{check_id}.json"))
         summary = collections.Counter(d["verdict"] for d in results)
         prog.halt.set()
         prog.thread.join()

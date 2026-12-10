@@ -7,6 +7,7 @@ from the address the state (from the list of states) and the district
 """
 import difflib
 import os
+import itertools
 import re
 import subprocess
 from dataclasses import dataclass, field
@@ -24,7 +25,8 @@ STATES = [
 STATE_ALIASES = {"TAMILNADU": "Tamil Nadu", "ORISSA": "Odisha", "PONDICHERRY": "Puducherry", "UTTARANCHAL": "Uttarakhand",
                  "CHATTISGARH": "Chhattisgarh", "NCT OF DELHI": "Delhi"}
 NOT_NAME = {"GOVERNMENT", "INDIA", "UNIQUE", "IDENTIFICATION", "AUTHORITY", "AADHAAR", "AADHAR", "MALE", "FEMALE",
-            "ADDRESS", "DOB", "YEAR", "BIRTH", "ENROLMENT", "ISSUE", "DATE", "VID", "HELP", "WWW"}
+            "ADDRESS", "DOB", "YEAR", "BIRTH", "ENROLMENT", "ISSUE", "DATE", "VID", "HELP", "WWW",
+            "INFORMATION", "DOWNLOAD", "GENERATION", "CITIZENSHIP", "IDENTITY", "PROOF", "SIGNATURE", "MOBILE"}
 DOB_RE = re.compile(r"(D\s*[O0]\s*B|DATE\s+OF\s+BIRTH|YEAR\s+OF\s+BIRTH|\bYOB\b|\b\d{2}[/-]\d{2}[/-]\d{4}\b)", re.I)
 DIST_RE = re.compile(r"\bDIST(?:RICT)?\b\s*[:.;\-]?\s*([A-Za-z][A-Za-z .]{1,40}?)\s*(?:,|;|-\s*\d|\d{6}|$)", re.I)
 PIN_RE = re.compile(r"\b(\d{3}\s?\d{3})\b")
@@ -129,7 +131,7 @@ def read_lines(data: bytes):
 
 
 REL_RE = re.compile(r"FATHER|HUSBAND|MOTHER|GUARDIAN|\b[SWDC]\s*/\s*O\b|\b[SWDC]O\b", re.I)
-HEAD_RE = re.compile(r"GOVERNMENT|INDIA|UNIQUE|AUTHORITY|ENROL", re.I)
+HEAD_RE = re.compile(r"GOVERNMENT|INDIA|UNIQUE|AUTHORITY|ENROL|INFORMATION|CITIZENSHIP|IDENTITY|DOWNLOAD|ELECTRONIC", re.I)
 
 
 def _strip_junk(ln):
@@ -351,8 +353,23 @@ def name_on_card(name: str, lines):
     every name-like line (never the Father / S/O lines or headings)."""
     import kyc
     best, best_line = "", ""
+    want = len(kyc.tokens(name))
+    glued = {"".join(p) for p in itertools.permutations(kyc.tokens(name))} if len(kyc.tokens(name)) <= 4 else set()
     for ln in lines:
-        if REL_RE.search(ln) or HEAD_RE.search(ln) or name_score(ln) < 0.2:
+        if REL_RE.search(ln) or HEAD_RE.search(ln):
+            continue
+        # The app's name inside a longer line ("<name> <address...>"): only an exact match counts.
+        words = _strip_junk(ln)
+        for i in range(max(0, len(words) - want + 1) if want >= 2 else 0):
+            part = " ".join(words[i:i + want])
+            if kyc.name_match(name, part)[0] == "same":
+                return "same", " ".join(w.title() for w in words[i:i + want])
+        # OCR often drops the space: "BoreddyRamatulashamma". The whole name glued counts.
+        if want >= 2 and len(min(glued, key=len, default="")) >= 8:
+            for w in words:
+                if "".join(kyc.tokens(w)) in glued:
+                    return "same", " ".join(t.title() for t in kyc.tokens(name))
+        if name_score(ln) < 0.2:
             continue
         cand = _clean_name(ln)
         if not cand:
