@@ -31,6 +31,8 @@ import xml.etree.ElementTree as ET
 
 import ee
 
+import plantcover
+
 warnings.filterwarnings("ignore")
 
 def _project():
@@ -51,6 +53,8 @@ def _project():
 PROJECT = _project()
 TRAIN_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "training_2021.json")
 CALIB_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "calibration.json")
+# Learned from the team's own decisions on 110 farmers (tune_risk.py makes this file).
+RISK = json.load(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "risk.json"), encoding="utf-8"))
 FIRST_YEAR, EMB_LAST_YEAR = 2017, 2025
 
 CLASSES = ["trees", "crops", "shrub", "built", "bare", "water"]
@@ -115,6 +119,14 @@ BUILDINGS = ee.FeatureCollection("GOOGLE/Research/open-buildings/v3/polygons")
 # Meta's 1 m canopy height map (from imagery of about 2018-2020): sees single trees and
 # orchards that the 10 m model can miss. Used as a baseline witness, not by the model.
 META = ee.ImageCollection("projects/meta-forest-monitoring-okw37/assets/CanopyHeight").mosaic()
+
+
+def newest_year(today=None):
+    """The latest year a check looks at. The current year counts from July on: earlier it
+    has few or no satellite images (in January Earth Engine has none and every parcel
+    failed), and half a year without the growing season looks like trees were lost."""
+    today = today or datetime.date.today()
+    return today.year if today.month >= 7 else today.year - 1
 
 
 # ---------- features ----------
@@ -453,6 +465,12 @@ def parcel_dict(geom, maps, calib, years, fr=None):
     })
 
 
+def risk(signals):
+    """How much the plot looks like those the team rejected (0 to 1), from risk.json."""
+    z = RISK["intercept"] + sum(RISK["coef"][k] * (signals[k] - RISK["mean"][k]) / RISK["sd"][k] for k in RISK["coef"])
+    return 1 / (1 + math.exp(-z))
+
+
 def _median(xs):
     s = sorted(x for x in xs if x is not None)
     if not s:
@@ -657,6 +675,8 @@ def decide(r, last_year):
                                 f"{last_year} so far: under water {wet[last_year]:.0%} of the time"))
 
     found += strict_checks(r, trees, dwt, early, now, loss, gfw, harvest, found)
+    signals = r.get("plants")
+    score = risk(signals) if signals else None
     notes = [(l, w) for l, w in found if l == "ok"]
     found = [(l, w) for l, w in found if l != "ok"]
     building_flag = any(l == "flag" and "building" in w for l, w in found)
@@ -676,7 +696,13 @@ def decide(r, last_year):
     else:
         verdict, found = "A person checks", [("review", f"nothing found, but only {covered:.0%} of the plot was seen "
                                                         f"cloud-free in every year (approving needs {CLEAR_SKY:.0%})")]
-    sources = {"model_trees": model_trees, "dw_trees": dwt,
+    if score is not None:
+        verdict, found = decide_by_risk(score, signals, found + notes, building_flag, river or land_now["type"] == "water")
+        notes = []
+        building_flag = False
+    elif "plants" in r:  # could not be measured
+        verdict, found = "A person checks", [("review", "the plants on the plot could not be measured")] + found
+    sources = {"model_trees": model_trees, "dw_trees": dwt, "risk": score, "signals": signals,
                "dry_green": {y: v.get("dry_green") for y, v in yrs.items()}, "meta_trees": r.get("meta_trees")}
     if building_flag:
         evidence = [f"Google building outline(s) inside the parcel ({round(r['bld_m2'])} m²)"] + evidence
@@ -685,6 +711,30 @@ def decide(r, last_year):
     return {**sources, "evidence": evidence, "verdict": verdict, "reasons": found + notes, "confidence": conf, "trees": trees, "built": built,
             "base": base, "now": now, "loss": loss, "drop_year": drop_year, "gfw": gfw, "covered": covered,
             "land": land, "land_now": land_now, "wet": wet, "vh": {y: v.get("vh") for y, v in yrs.items()}}
+
+
+def decide_by_risk(score, signals, found, building, water):
+    """The verdict from the risk score, learned from the team's own decisions (tune_risk.py):
+    low = Approve, high = Flag, and only the unsure middle goes to a person. Facts the score
+    can't see still go to a person: a real building or water on the plot, or two outside
+    witnesses of a clearing where the score sees none. Everything else the older rules
+    noticed is a note. Returns (verdict, reasons)."""
+    by = signals["cover_by_year"]
+    seen = (f"plants of 1 m or more: {by[0]:.0%} of the plot in {FIRST_YEAR}, {by[-1]:.0%} in {FIRST_YEAR + len(by) - 1}"
+            if by[0] is not None and by[-1] is not None else "plant cover measured")
+    lost = f"{signals['cover_lost'] ** 2:.0%} of the plot lost its plants since {FIRST_YEAR}"
+    # The old rules' own "nothing found" lines would contradict this verdict.
+    notes = [("ok", w) for _, w in found if not w.startswith(("no tree loss and no building", "nothing found, but"))]
+    if score >= RISK["reject_above"]:
+        return "Flag", [("flag", f"risk score {score:.0%}: {lost} ({seen})"
+                                 + (", and its lowest green of the year developed worse than on most farms"
+                                    if signals["low_green_lost"] > RISK["mean"]["low_green_lost"] else ""))] + notes
+    hard = [w for lvl, w in found if building and "building" in w or water and "water or river" in w or lvl == "flag"]
+    if hard:
+        return "A person checks", [("review", w) for w in hard] + [("ok", f"risk score {score:.0%}: {seen}")]
+    if score >= RISK["approve_below"]:
+        return "A person checks", [("review", f"risk score {score:.0%}, too close to call: {lost} ({seen})")] + notes
+    return "Approve", [("ok", f"risk score {score:.0%}: {seen}, no real loss since {FIRST_YEAR}")] + notes
 
 
 def strict_checks(r, trees, dwt, early, now, loss, gfw, harvest, found):
@@ -779,6 +829,9 @@ PHOTO_WORKERS = int(os.environ.get("LANDCHECK_PHOTO_WORKERS", "6"))
 # found up front with a cheap count and checked alone, two years per request, in parallel.
 HEAVY_IMAGES = int(os.environ.get("LANDCHECK_HEAVY_IMAGES", "200"))
 HEAVY_YEARS = 2
+# Every request that trains the model carries the training points (20 MB of text), so many side
+# by side fill the server's memory (700 MB): at most this many at once, the rest wait.
+BIG_REQUESTS = int(os.environ.get("LANDCHECK_BIG_REQUESTS", "6"))
 PIC_PX = 300  # longest side of each picture
 
 # Work units per parcel, for progress: the satellite numbers take most of the time,
@@ -841,19 +894,24 @@ class TooLong(Exception):
         return f"Earth Engine took longer than {PARCEL_BUDGET // 60} minutes"
 
 
-def _retry(fn, stopped, tries=5, until=None):
+def _retry(fn, stopped, tries=5, until=None, split_slow=False):
     """Runs fn, waiting and retrying when Earth Engine is busy or the network drops.
     Raises TooHeavy when the request itself is too big, Fatal when nothing can work,
-    TooLong once the time budget (until, a time.time()) is spent."""
+    TooLong once the time budget (until, a time.time()) is spent. split_slow: a request that
+    ran into the 4-minute deadline counts as too big at once; sent again unchanged it only
+    runs into it again, until the whole budget is gone (Dec 2026: 4-11 of 141 parcels)."""
     for attempt in range(tries):
         if stopped():
             raise _Abort()
         if until and time.time() > until:
             raise TooLong()
+        t0 = time.time()
         try:
             return fn()
         except Exception as e:
             kind = _problem(e)
+            if split_slow and kind == "retry" and time.time() - t0 > 200:
+                kind = "split"
             if kind == "split":
                 raise TooHeavy(str(e)) from e
             if kind == "fatal":
@@ -951,7 +1009,7 @@ def check(path, outdir, title=None, progress=None, saved=None, on_parcel=None, o
     import threading
     from concurrent.futures import ThreadPoolExecutor, as_completed
     os.makedirs(outdir, exist_ok=True)
-    last_year = datetime.date.today().year
+    last_year = newest_year()
     years = list(range(FIRST_YEAR, last_year + 1))
     if not os.path.exists(CALIB_FILE):
         sys.exit("No calibration.json yet: run  python landcheck.py accuracy  first.")
@@ -967,6 +1025,7 @@ def check(path, outdir, title=None, progress=None, saved=None, on_parcel=None, o
         print("Earth Engine: the free compute quota is used up (restricted mode): checking one request at a time", flush=True)
         if on_slow:
             on_slow()
+    big = threading.BoundedSemaphore(1 if slow else BIG_REQUESTS)
     workers, photo_workers = (1, 1) if slow else (WORKERS, PHOTO_WORKERS)
     budget = PARCEL_BUDGET * (2 if slow else 1)
     lock = threading.Lock()
@@ -1036,7 +1095,9 @@ def check(path, outdir, title=None, progress=None, saved=None, on_parcel=None, o
         """One parcel's numbers for the given years (and, with fr, the parcel-wide part and
         what the pictures need). Splits into smaller requests if this one is too heavy."""
         try:
-            return _retry(lambda: parcel_dict(geom, maps, calib, yrs, fr).getInfo(), stopped, until=until)
+            with big:
+                return _retry(lambda: parcel_dict(geom, maps, calib, yrs, fr).getInfo(), stopped, until=until,
+                              split_slow=len(yrs) > 1 or bool(yrs and fr is not None))
         except TooHeavy:
             return fetch_split(geom, maps, yrs, fr, until)
 
@@ -1057,16 +1118,17 @@ def check(path, outdir, title=None, progress=None, saved=None, on_parcel=None, o
     def fetch_group(items, until):
         """{parcel index: numbers or the error} for a group, in one request when it fits."""
         try:
-            got = _retry(lambda: ee.List([parcel_dict(g, m, calib, years, fr) for _, g, m, fr in items]).getInfo(), stopped, until=until)
+            with big:
+                got = _retry(lambda: ee.List([parcel_dict(g, m, calib, years, fr) for _, g, m, fr in items]).getInfo(), stopped, until=until, split_slow=True)
             return {i: r for (i, _, _, _), r in zip(items, got)}
         except Fatal:
             raise
         except TooLong as e:  # the budget is spent: these parcels go to a person
             return {i: e for i, _, _, _ in items}
         except Exception as e:
-            if len(items) > 1:  # one heavy or broken parcel: split the group to find it
-                h = len(items) // 2
-                return {**fetch_group(items[:h], until), **fetch_group(items[h:], until)}
+            if len(items) > 1:  # one heavy or broken parcel: each on its own, side by side
+                with ThreadPoolExecutor(1 if slow else len(items)) as ex:
+                    return {i: r for part in ex.map(lambda it: fetch_group([it], until), items) for i, r in part.items()}
             i, g, m, fr = items[0]
             if not isinstance(e, TooHeavy):
                 return {i: e}
@@ -1157,6 +1219,11 @@ def check(path, outdir, title=None, progress=None, saved=None, on_parcel=None, o
             items.append((i, geom, year_maps(geom, last_year, full, base), frame(parcels[i][2])))
         if not items:
             return
+        # Plant cover per year (plantcover.py): light requests of their own, sent while the
+        # group's big request runs.
+        until = time.time() + budget
+        plants = {i: photo_pool.submit(_retry, lambda ring=parcels[i][2]: plantcover.signals(
+            plantcover.fetch(ring, last_year, s2_clear, EMB_LAST_YEAR)), stopped, until=until) for i, _, _, _ in items}
         counts = image_counts(items)
         heavy = {i for i, _, _, _ in items if counts.get(i, 0) > HEAVY_IMAGES}
         light = [it for it in items if it[0] not in heavy]
@@ -1179,6 +1246,13 @@ def check(path, outdir, title=None, progress=None, saved=None, on_parcel=None, o
                 ee_errors.append(r)
                 give_up(i, "Earth Engine error: " + (str(r).strip() or r.__class__.__name__)[:200])
                 continue
+            try:
+                r["plants"] = plants[i].result()
+            except (_Abort, Fatal):
+                raise
+            except Exception as e:  # not measured: the decision sends it to a person
+                print(f"  {parcels[i][0]}: plant cover: {e!r}", flush=True)
+                r["plants"] = None
             try:
                 started.append((i,) + start(i, geom, fr, r))
             except _Abort:
@@ -1222,10 +1296,10 @@ def check(path, outdir, title=None, progress=None, saved=None, on_parcel=None, o
         print("   year  trees m²  built m²")
         for y in sorted(d["trees"]):
             print(f"   {y}  {round(d['trees'][y]):8}  {round(d['built'][y]):8}{'  (to date)' if y == last_year else ''}")
-        print(f"   LAND TYPE NOW ({d['land_now']['year']} so far): {land_text(d['land_now'])}")
+        print(f"   LAND TYPE NOW ({d['land_now']['year']}{'' if d['land_now']['year'] < datetime.date.today().year else ' so far'}): {land_text(d['land_now'])}")
         print(f"   last full year ({d['land']['year']}): {land_text(d['land'])}")
         print(f"   VERDICT: {d['verdict']}  ({len(d['evidence'])} sources agree)" if d.get("evidence") else
-              f"   VERDICT: {d['verdict']}  (model certainty {d['confidence']:.0%})")
+              f"   VERDICT: {d['verdict']}  (" + (f"risk score {d['risk']:.0%})" if d.get("risk") is not None else f"model certainty {d['confidence']:.0%})"))
         for _, why in d["reasons"]:
             print("    -", why)
     json.dump([{k: v for k, v in d.items() if k != "card_html"} for d in results],
@@ -1327,8 +1401,8 @@ def card_html(d, outdir, last_year):
 <section class="card">
   <header><h2>{html.escape(d['name'])}</h2><span><span class="badge {COLOUR[d['verdict']]}">{d['verdict']}</span>{was_html(d)}</span></header>
   <p class="meta">{round(d['area'])} m² ({d['area'] / 4046.86:.2f} acres) · {html.escape(d['src'])} ·
-     {maps_link} ·     {(str(len(d['evidence'])) + " independent sources agree") if d.get('evidence') else ("model certainty " + format(d['confidence'], '.0%'))}</p>
-  <p class="land"><b>Land type now ({d['land_now']['year']} so far):</b> {html.escape(land_text(d['land_now']))}<br>
+     {maps_link} ·     {(str(len(d['evidence'])) + " independent sources agree") if d.get('evidence') else ("risk score " + format(d['risk'], '.0%')) if d.get('risk') is not None else ("model certainty " + format(d['confidence'], '.0%'))}</p>
+  <p class="land"><b>Land type now ({d['land_now']['year']}{'' if d['land_now']['year'] < datetime.date.today().year else ' so far'}):</b> {html.escape(land_text(d['land_now']))}<br>
      <span class="meta">Last full year ({d['land']['year']}): {html.escape(land_text(d['land']))}</span></p>
   <ul class="reasons">{reasons}</ul>
   <div class="grid">
@@ -1402,7 +1476,7 @@ if __name__ == "__main__":
     elif cmd == "accuracy":
         accuracy()
     elif cmd == "report" and len(sys.argv) > 2:
-        report(json.load(open(os.path.join(sys.argv[2], "results.json"))), sys.argv[2], datetime.date.today().year)
+        report(json.load(open(os.path.join(sys.argv[2], "results.json"))), sys.argv[2], newest_year())
     elif cmd == "check" and len(sys.argv) > 2:
         check(sys.argv[2], sys.argv[3] if len(sys.argv) > 3 else os.path.join(os.path.dirname(os.path.abspath(sys.argv[2])), "report"))
     else:

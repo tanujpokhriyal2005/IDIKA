@@ -153,7 +153,7 @@ def run(conn, check_id, name, file_name, kml, parcels):
         # the page around them, so the dashboard can show the report as it fills in.
         names = [p[0] for p in landcheck.read_parcels(src)]
         conn.execute("UPDATE land_checks SET shell = %s WHERE id = %s",
-                     (landcheck.page_shell(name, len(names), datetime.date.today().year), check_id))
+                     (landcheck.page_shell(name, len(names), landcheck.newest_year()), check_id))
         with conn.cursor() as cur:
             cur.executemany("INSERT INTO land_check_parcels (check_id, idx, name) VALUES (%s, %s, %s) ON CONFLICT DO NOTHING",
                             [(check_id, i, n) for i, n in enumerate(names)])

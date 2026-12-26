@@ -25,7 +25,7 @@ import (
 // The API only stores the upload, lists checks and serves the finished reports.
 
 const (
-	maxLandParcels = 50
+	maxLandParcels = 150 // also MAX_PARCELS in web/js/pages/landcheck.js
 	maxKMLBytes    = 5 << 20
 )
 
@@ -157,7 +157,7 @@ func (s *Server) handleDashLandCheckCreate(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	if n > maxLandParcels {
-		fail("file", "This file has "+strconv.Itoa(n)+" parcels. Check at most 50 at a time.")
+		fail("file", "This file has "+strconv.Itoa(n)+" parcels. Check at most "+strconv.Itoa(maxLandParcels)+" at a time.")
 		return
 	}
 	in.Name = strings.Join(strings.Fields(in.Name), " ")

@@ -4,6 +4,7 @@ import { refreshAgent } from '../app.js';
 // Land check: upload a KML, the land check agent checks every parcel's satellite
 // history and leaves a report here.
 
+const MAX_PARCELS = 150; // per upload; also maxLandParcels in landcheck.go
 const VERDICTS = [['Flag', 'p-rejected'], ['A person checks', 'p-pending'], ['Approve', 'p-approved']];
 
 function agentLine(seenAt) {
@@ -120,7 +121,7 @@ export default async function landCheckPage({ el }) {
           <span class="lc-kml">KML</span>
           <b>Drop a KML or KMZ file here</b>
           <span>or <u>choose a file</u></span>
-          <span class="hint">Drawn in Google Earth, exported from Fieldproof, or any KML with polygons · up to 50 parcels · about 2 minutes per parcel</span>
+          <span class="hint">Drawn in Google Earth, exported from Fieldproof, or any KML with polygons · up to ${MAX_PARCELS} parcels · about 2 minutes per parcel</span>
         </label>
         <div id="chosen"></div>
         <div class="field"><label class="lbl" for="lc-name">Name this check</label><input class="input" id="lc-name" maxlength="80" placeholder="e.g. Aligarh test batch"></div>
@@ -149,7 +150,7 @@ export default async function landCheckPage({ el }) {
       const n = countParcels(text);
       if (n === null) { showChosen(`${file.name} doesn't look like a KML file.`, true); return; }
       if (!n) { showChosen(`No parcels in ${file.name}: it needs at least one polygon (a closed boundary).`, true); return; }
-      if (n > 50) { showChosen(`${file.name} has ${n} parcels. Check at most 50 at a time.`, true); return; }
+      if (n > MAX_PARCELS) { showChosen(`${file.name} has ${n} parcels. Check at most ${MAX_PARCELS} at a time.`, true); return; }
       chosen = { fileName: file.name, kml: text };
       showChosen(html`<b>${file.name}</b> · ${n} parcel${n === 1 ? '' : 's'} found`);
     } else {

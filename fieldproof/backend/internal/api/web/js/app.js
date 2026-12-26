@@ -8,7 +8,7 @@ import { ngosPage, surveyorsPage, stateLeadsPage } from './pages/people.js';
 import issuePage from './pages/issue.js';
 import accessPage from './pages/access.js';
 import insightsPage from './pages/insights.js';
-import landCheckPage from './pages/landcheck.js?v=4';
+import landCheckPage from './pages/landcheck.js?v=5';
 
 const ROUTES = [
   { path: '/dash/login', page: loginPage, public: true },

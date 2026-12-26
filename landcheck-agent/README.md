@@ -76,7 +76,7 @@ About 20–30 s per parcel instead of ~5 min, with exactly the same numbers and 
   quick count and checked alone in two-year pieces; a request that runs out of memory is
   split and retried; a parcel that still can't be checked shows as "A person checks"
   with the reason, and the rest of the upload carries on.
-- The dashboard takes at most 50 parcels per upload.
+- The dashboard takes at most 150 parcels per upload.
 
 ## Accuracy update (Dec 2026)
 
@@ -108,6 +108,32 @@ One source → a person checks; nothing outside the model → only a note. Built
 building outline or Dynamic World's built-up area growing too. Flags show "N independent
 sources agree" instead of the model's pixel certainty. Batch 1 (user's answers): 44/47, no
 false flags; batch-2 reports (1648y, 2425sat, 3814ram, 3943Jar) all right.
+
+## V5: plant cover and a risk score learned from the team (Dec 2026)
+
+The team's decisions on 110 farmers are the answer key. They also reject plots that lost scrub or
+scattered trees, which the 10 m land-cover map misses. V5 decides on that:
+
+- `plantcover.py`: a small neural net learned, from Meta's open 1 m canopy map (v2, CC BY 4.0) on
+  150 areas around the farms, what share of a 10 m square is under plants of 1 m or more, given
+  its AlphaEarth numbers. Run on every year since 2017 it shows plants coming and going.
+- `risk.json`: two signals, plants lost since 2017 and the year's lowest green falling, turned into
+  a risk score by `tune_risk.py`. Low = Approve, high = Flag, the unsure middle = a person.
+  `REVIEW_SHARE` sets how many go to a person (20 %).
+- Buildings, water and clearings seen by two outside witnesses still go to a person. The other old
+  rules are notes.
+
+| On 110 farmers (each judged by rules that never saw them) | to a person | decisions right |
+|---|---|---|
+| Old agent | 12 % | 45 % |
+| Strict approval | 40 % | 50 % |
+| V5 | 19 % | 72 % |
+
+Wrong approvals 33 %, wrong rejections 24 %. Tested without gain: AlphaEarth or TESSERA numbers
+directly, FAO Whisp's layers (forest scale), Meta canopy v1 against v2 (same photos).
+More decisions: add them to the signals file and run `python tune_risk.py signals.json --write`.
+
+The latest year counts from July on (`newest_year`): before, every check failed on 1 January.
 
 ## Limits of this version
 
