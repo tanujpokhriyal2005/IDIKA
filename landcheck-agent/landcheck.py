@@ -713,28 +713,49 @@ def decide(r, last_year):
             "land": land, "land_now": land_now, "wet": wet, "vh": {y: v.get("vh") for y, v in yrs.items()}}
 
 
-def decide_by_risk(score, signals, found, building, water):
+# What the risk score can't see, found on the plot itself or right beside it: a person looks.
+STRUCTURE_M2 = 500  # a roof, tank or net this big, put up since 2019 (smaller or only touching the edge: fine)
+RIVER_KM2 = 250     # land draining into a river within 20 m: a river, not a ditch
+STANDING_WATER = 0.3  # share of the clear days after the monsoon with water on or within 30 m of the plot
+ORCHARD = 0.30      # share of the plot planted in even rows: an orchard, the team calls the farmer
+GREENER = 0.10      # driest-month greenness up this much since 2017-19: trees or a plantation may stand there now
+
+
+def decide_by_risk(score, m, found, building, water):
     """The verdict from the risk score, learned from the team's own decisions (tune_risk.py):
     low = Approve, high = Flag, and only the unsure middle goes to a person. Facts the score
-    can't see still go to a person: a real building or water on the plot, or two outside
-    witnesses of a clearing where the score sees none. Everything else the older rules
-    noticed is a note. Returns (verdict, reasons)."""
-    by = signals["cover_by_year"]
-    seen = (f"plants of 1 m or more: {by[0]:.0%} of the plot in {FIRST_YEAR}, {by[-1]:.0%} in {FIRST_YEAR + len(by) - 1}"
-            if by[0] is not None and by[-1] is not None else "plant cover measured")
-    lost = f"{signals['cover_lost'] ** 2:.0%} of the plot lost its plants since {FIRST_YEAR}"
+    can't see still go to a person. Everything else the older rules noticed is a note.
+    m: plantcover.measure()'s numbers. Returns (verdict, reasons)."""
+    by = m["cover_by_year"]
+    seen = f"plants of 1 m or more on {by[0]:.0%} of the plot in {FIRST_YEAR}, {by[-1]:.0%} in {FIRST_YEAR + len(by) - 1}"
+    why = [w for k, w in (("plants_lost", "plants kept disappearing since 2017"),
+                          ("low_green_lost", "it stays less green in the driest months than most farms"),
+                          ("crowns", "it had more trees around 2016-20 than most farms")) if m[k] > RISK["mean"][k]]
     # The old rules' own "nothing found" lines would contradict this verdict.
     notes = [("ok", w) for _, w in found if not w.startswith(("no tree loss and no building", "nothing found, but"))]
+    # An orchard already on the plot is not a clearing: the team asks the farmer, whatever the
+    # score. Unless it was cut: covered before, next to nothing in the last years.
+    was, still = sorted(by[:3])[1], max(by[-2:])
+    if m.get("rows", 0) >= ORCHARD and not (was >= .30 and still < .05):
+        return "A person checks", [("review", f"looks like an orchard: plants stand in even rows on about {m['rows']:.0%} of the plot "
+                                    f"(1 m map, photos of 2016-20). Ask the farmer ({seen})")] + notes
     if score >= RISK["reject_above"]:
-        return "Flag", [("flag", f"risk score {score:.0%}: {lost} ({seen})"
-                                 + (", and its lowest green of the year developed worse than on most farms"
-                                    if signals["low_green_lost"] > RISK["mean"]["low_green_lost"] else ""))] + notes
+        return "Flag", [("flag", f"risk score {score:.0%}: " + ("; ".join(why) or "several small signs together") + f" ({seen})")] + notes
     hard = [w for lvl, w in found if building and "building" in w or water and "water or river" in w or lvl == "flag"]
+    if m["structure_m2"] >= STRUCTURE_M2:
+        hard.append(f"something was built or put up on the plot around {m['structure_year']}: about {round(m['structure_m2'])} m² "
+                    f"changed colour like a roof, tank or net")
+    if m["river_km2"] >= RIVER_KM2:
+        hard.append(f"a river runs within about 20 m of the plot ({round(m['river_km2'])} km² of land drains into it)")
+    if m["water"] >= STANDING_WATER and not water:
+        hard.append(f"water stands on or beside the plot on {m['water']:.0%} of the clear days after the monsoon")
+    if m["low_green_lost"] <= -GREENER:
+        hard.append("the plot is much greener in the driest months than in 2017-19: trees or a plantation may be standing on it now")
     if hard:
         return "A person checks", [("review", w) for w in hard] + [("ok", f"risk score {score:.0%}: {seen}")]
     if score >= RISK["approve_below"]:
-        return "A person checks", [("review", f"risk score {score:.0%}, too close to call: {lost} ({seen})")] + notes
-    return "Approve", [("ok", f"risk score {score:.0%}: {seen}, no real loss since {FIRST_YEAR}")] + notes
+        return "A person checks", [("review", f"risk score {score:.0%}, too close to call: " + ("; ".join(why) or "mixed signs") + f" ({seen})")] + notes
+    return "Approve", [("ok", f"risk score {score:.0%}: {seen}, no clear loss")] + notes
 
 
 def strict_checks(r, trees, dwt, early, now, loss, gfw, harvest, found):
@@ -1222,8 +1243,8 @@ def check(path, outdir, title=None, progress=None, saved=None, on_parcel=None, o
         # Plant cover per year (plantcover.py): light requests of their own, sent while the
         # group's big request runs.
         until = time.time() + budget
-        plants = {i: photo_pool.submit(_retry, lambda ring=parcels[i][2]: plantcover.signals(
-            plantcover.fetch(ring, last_year, s2_clear, EMB_LAST_YEAR)), stopped, until=until) for i, _, _, _ in items}
+        plants = {i: photo_pool.submit(_retry, lambda ring=parcels[i][2]: plantcover.measure(
+            ring, last_year, s2_clear, EMB_LAST_YEAR), stopped, until=until) for i, _, _, _ in items}
         counts = image_counts(items)
         heavy = {i for i, _, _, _ in items if counts.get(i, 0) > HEAVY_IMAGES}
         light = [it for it in items if it[0] not in heavy]

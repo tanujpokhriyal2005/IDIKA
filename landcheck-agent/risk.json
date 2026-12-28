@@ -1,18 +1,21 @@
 {
  "about": "Learned by tune_risk.py from 110 team decisions. No farm data in here.",
- "intercept": 0.161814,
+ "intercept": 0.161507,
  "coef": {
-  "cover_lost": 0.596888,
-  "low_green_lost": 0.422487
+  "plants_lost": 0.482127,
+  "low_green_lost": 0.38861,
+  "crowns": 0.38822
  },
  "mean": {
-  "cover_lost": 0.124167,
-  "low_green_lost": -0.032291
+  "plants_lost": 0.110238,
+  "low_green_lost": -0.02954,
+  "crowns": 2.16789
  },
  "sd": {
-  "cover_lost": 0.12461,
-  "low_green_lost": 0.042365
+  "plants_lost": 0.124631,
+  "low_green_lost": 0.045552,
+  "crowns": 1.685085
  },
- "approve_below": 0.462495,
- "reject_above": 0.537505
+ "approve_below": 0.46,
+ "reject_above": 0.55
 }

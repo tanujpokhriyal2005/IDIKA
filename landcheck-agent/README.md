@@ -117,19 +117,38 @@ scattered trees, which the 10 m land-cover map misses. V5 decides on that:
 - `plantcover.py`: a small neural net learned, from Meta's open 1 m canopy map (v2, CC BY 4.0) on
   150 areas around the farms, what share of a 10 m square is under plants of 1 m or more, given
   its AlphaEarth numbers. Run on every year since 2017 it shows plants coming and going.
-- `risk.json`: two signals, plants lost since 2017 and the year's lowest green falling, turned into
-  a risk score by `tune_risk.py`. Low = Approve, high = Flag, the unsure middle = a person.
-  `REVIEW_SHARE` sets how many go to a person (20 %).
-- Buildings, water and clearings seen by two outside witnesses still go to a person. The other old
-  rules are notes.
+- `risk.json`: three signals turned into a risk score by `tune_risk.py`: plants disappearing year
+  after year, the year's lowest green falling, and trees counted on the 1 m map (photos of
+  2016-20). Low = Approve, clearly high = Flag, in between = a person (`REJECT_MARGIN`).
+- After the team's Google Earth check of seven cases: a 5 m strip along the boundary is ignored
+  (drawn boundaries are a few metres off; a shed that only touches the edge is fine), plots under
+  about 2,000 m² count less, and these go to a person: a structure of 500 m² or more put up since
+  2019 (squares turning blue against the rest of the plot), a river within 20 m (250 km² or more
+  draining into it), standing water, and a plot much greener in the driest months than in 2017-19
+  (`GREENER`: trees or a plantation may stand there now).
+- Orchards (`plantcover.planted_rows`, `ORCHARD`): the programme intercrops with crops, not with trees
+  already standing. Plants in even rows on 30 % of the plot on Meta's 1 m map go to a person, whatever
+  the risk score, so the team can ask the farmer; an orchard that was cut (30 % covered before, under
+  5 % now) is judged as a clearing. The map's photos are from 2016-20: younger orchards are not seen.
+- Buildings, river beds and clearings seen by two outside witnesses still go to a person. The other
+  old rules are notes.
 
-| On 110 farmers (each judged by rules that never saw them) | to a person | decisions right |
-|---|---|---|
-| Old agent | 12 % | 45 % |
-| Strict approval | 40 % | 50 % |
-| V5 | 19 % | 72 % |
+| 110 farmers, each judged by rules that never saw them | to a person | right | wrong approvals | wrong rejections |
+|---|---|---|---|---|
+| Old agent | 12 % | 45 % | 55 % | 50 % |
+| Strict approval | 40 % | 50 % | 50 % | 50 % |
+| V5 | 19 % | 72 % | 33 % | 24 % |
+| V5.1 | 18 % | 79 % | 21 % | 22 % |
+| V5.2 (`GREENER`) | 23 % | 80 % | 18 % | 22 % |
+| V5.3 (`ORCHARD`) | 26 % | 79 % | 18 % | 23 % |
 
-Wrong approvals 33 %, wrong rejections 24 %. Tested without gain: AlphaEarth or TESSERA numbers
+Tested on a Google Earth review of 189 more farmers and not adopted: approving more of the risk
+0.46-0.65 plots. It fits the review, but on the database answers wrong approvals go from about 9 to 30.
+
+The structure and river limits rest on one confirmed case each; check them as more come in.
+Tested without gain: orchards from AlphaEarth, learned from planted rows near the farms (found 26 %
+of them at 3 % false alarms, and did not match the team's cases);
+AlphaEarth or TESSERA numbers
 directly, FAO Whisp's layers (forest scale), Meta canopy v1 against v2 (same photos).
 More decisions: add them to the signals file and run `python tune_risk.py signals.json --write`.
 
